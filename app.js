@@ -6,7 +6,7 @@ const $ = id => document.getElementById(id);
 const video = $('video'), overlay = $('overlay'), octx = overlay.getContext('2d');
 
 /* ---------- settings ---------- */
-const APP_VERSION = 6;
+const APP_VERSION = 7;
 const DEF = { flatten: true, original: false, sound: true, sharp: 5, hold: 4, bw: false, auto: true, zoom: null, mode: 'page', v: APP_VERSION };
 let opt = { ...DEF };
 try { opt = { ...DEF, ...JSON.parse(localStorage.getItem('ps-opt') || '{}') }; } catch {}
@@ -356,18 +356,18 @@ function analyseLetters(now) {
     if (noTextFrames > 2) { drawCells(null); setMeter(0); setStatus('Looking for letters…'); }
     return;
   }
-  const still = mv < 4;
+  // a few sharp letters are enough: no waiting, take it the moment they are crisp
+  const still = mv < 6;
   stableFrames = still ? stableFrames + 1 : 0;
   if (stableFrames === 1) stableSince = now;
-  const sc = F.fw / TW, sh = stableFrames ? sharpness(F.fx + r.at[0] * sc, F.fy + r.at[1] * sc) : 0;
-  if (stableFrames <= 1) peak = 0;
+  const sc = F.fw / TW, sh = still ? sharpness(F.fx + r.at[0] * sc, F.fy + r.at[1] * sc) : 0;
   peak = Math.max(peak, sh);
-  const need = sharpNeed(), hold = opt.hold;
-  const sharpOK = sh >= need && sh >= peak * 0.8;
-  const lateOK = now - stableSince > 1200 && sh >= need * 0.6 && sh >= peak * 0.9;
-  setMeter(Math.min(1, stableFrames / hold) * 0.6 + Math.min(1, sh / need) * 0.4);
+  const need = sharpNeed() * 0.8;
+  const sharpOK = sh >= need;
+  const lateOK = now - stableSince > 500 && sh >= need * 0.7;
+  setMeter(Math.min(1, sh / need));
   drawCells(r);
-  if (stableFrames < hold) return setStatus('Letters found: hold still…');
+  if (!still) return setStatus('Letters found: hold still…');
   if (!(sharpOK || lateOK)) return setStatus('Focusing on the letters…', 'warn');
   if (opt.auto) { snapShot = sn; capture(null, false, true); }
   else setStatus('Ready: tap the button', 'ok');

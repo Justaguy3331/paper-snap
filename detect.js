@@ -391,7 +391,7 @@ function findText(gray, w, h) {
     }
     if (!best || n > best.n) best = { n, at: [(sx / n + 0.5) * C, (sy / n + 0.5) * C] };
   }
-  return { found: cells.length >= 5 && best && best.n >= 3, cells, C, at: best ? best.at : null, count: cells.length };
+  return { found: !!best && best.n >= 2, cells, C, at: best ? best.at : null, count: cells.length };
 }
 
 return { findPaper, findText, toGray, polyArea, clean, debug: null };
