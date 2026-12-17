@@ -6,7 +6,7 @@ const $ = id => document.getElementById(id);
 const video = $('video'), overlay = $('overlay'), octx = overlay.getContext('2d');
 
 /* ---------- settings ---------- */
-const APP_VERSION = 8;
+const APP_VERSION = 9;
 const DEF = { flatten: true, original: false, sound: true, sharp: 5, hold: 4, bw: false, auto: true, zoom: null, mode: 'page', v: APP_VERSION };
 let opt = { ...DEF };
 try { opt = { ...DEF, ...JSON.parse(localStorage.getItem('ps-opt') || '{}') }; } catch {}

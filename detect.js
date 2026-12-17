@@ -345,8 +345,8 @@ function findPaper(gray, w, h, rgba) {
    dark on light (print) or light on dark (screens, signs). Marks alone are not enough, since a
    desk, fabric or a keyboard edge has marks too. Writing is recognised by its order: marks of
    similar height sitting side by side in a row, like letters on a line. */
-function findText(gray, w, h) {
-  const k = Math.max(1, Math.round(w / 160)), n = w * h;
+function textAt(gray, w, h) {
+  const k = 2, n = w * h;
   let c = gray, o = gray;
   for (let i = 0; i < k; i++) c = rank3(c, w, h, true);
   for (let i = 0; i < k; i++) c = rank3(c, w, h, false);        // closing: dark marks filled in
@@ -375,7 +375,18 @@ function findText(gray, w, h) {
       if (bh < 3 || bh > h * 0.1 || bw > w * 0.35 || cnt < 5) continue;
       const ar = bw / bh;
       if (ar < 0.12 || ar > 12 || fill < 0.12 || fill > 0.92) continue;
-      comps.push({ x: (x0 + x1) / 2, y: (y0 + y1) / 2, w: bw, h: bh, x0, y0, dark });
+      // what's around the mark: letters sit on a plain background (paper, a screen), not on a texture
+      const ex = Math.max(2, Math.round(bh * 0.8));
+      let sn = 0, s1 = 0, s2 = 0, mk = 0, tot = 0;
+      for (let y = Math.max(0, y0 - ex); y <= Math.min(h - 1, y1 + ex); y++) for (let x = Math.max(0, x0 - ex); x <= Math.min(w - 1, x1 + ex); x++) {
+        const p = y * w + x; tot++;
+        if (c[p] - gray[p] > 12 || gray[p] - o[p] > 12) { mk++; continue; }
+        const v = gray[p]; sn++; s1 += v; s2 += v * v;
+      }
+      const bgStd = sn > 4 ? Math.sqrt(Math.max(0, s2 / sn - (s1 / sn) ** 2)) : 99, markFrac = mk / tot;
+      if (PaperDetect.stats) PaperDetect.stats.push([+bgStd.toFixed(1), +markFrac.toFixed(2)]);
+      if (bgStd > 10 || markFrac > 0.7) continue;    // textured (rug, wood, fabric) or crowded with specks
+      comps.push({ x: (x0 + x1) / 2, y: (y0 + y1) / 2, w: bw, h: bh, x0, y0, dark, bgStd, markFrac });
     }
   }
   // neighbours: similar height, same kind, close by along a roughly horizontal or vertical line
@@ -396,7 +407,7 @@ function findText(gray, w, h) {
         if (d > (a.w + b.w) / 2 + hm * 2.2 || d < 1) continue;
         // along a line: mostly sideways (or mostly up/down if the text is turned)
         const ang = Math.abs(Math.atan2(dy, dx) * 180 / Math.PI), off = Math.min(ang, 180 - ang);
-        if (off > 35 && Math.abs(90 - ang) > 35) continue;
+        if (off > 30) continue;                    // rows of letters run sideways
         dirs.push([dx / d, dy / d, j, d]);
       }
     }
@@ -422,9 +433,23 @@ function findText(gray, w, h) {
     const o = mid.get(j);
     if (o && Math.abs(o.dir[0] * m.dir[0] + o.dir[1] * m.dir[1]) > 0.94) { rows++; break; }
   }
-  const found = rows >= 6;                  // a word or two; chance line-ups in clutter stay below this
+  const found = rows >= 4;                  // a short word or more
   return { found, boxes, rows, at: middle.length ? [sx / middle.length, sy / middle.length] : null, count: middle.length };
 }
 
-return { findPaper, findText, toGray, polyArea, clean, debug: null };
+/* letters of any size: look at full detail (small print) and at half size (big letters, signs) */
+function findText(gray, w, h) {
+  const a = textAt(gray, w, h);
+  const w2 = w >> 1, h2 = h >> 1, g2 = new Uint8Array(w2 * h2);
+  for (let y = 0; y < h2; y++) for (let x = 0; x < w2; x++) {
+    const p = 2 * y * w + 2 * x;
+    g2[y * w2 + x] = (gray[p] + gray[p + 1] + gray[p + w] + gray[p + w + 1]) >> 2;
+  }
+  const b = textAt(g2, w2, h2);
+  const best = b.rows > a.rows ? { ...b, at: b.at && [b.at[0] * 2, b.at[1] * 2] } : a;
+  return { found: a.found || b.found, rows: Math.max(a.rows, b.rows), at: best.at, count: a.count + b.count,
+    boxes: a.boxes.concat(b.boxes.map(([x, y, bw, bh]) => [x * 2, y * 2, bw * 2, bh * 2])) };
+}
+
+return { findPaper, findText, toGray, polyArea, clean, debug: null, stats: null };
 })();

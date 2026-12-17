@@ -1,7 +1,7 @@
 // Offline cache for Paper Snap. Always asks the network first (bypassing the browser cache), so updates
 // arrive at once; the cached copy is only used offline.
-const V = 'paper-snap-v8';
-const FILES = ['./', 'index.html', 'style.css?v=8', 'detect.js?v=8', 'app.js?v=8', 'manifest.webmanifest', 'icon-180.png', 'icon-192.png', 'icon-512.png'];
+const V = 'paper-snap-v9';
+const FILES = ['./', 'index.html', 'style.css?v=9', 'detect.js?v=9', 'app.js?v=9', 'manifest.webmanifest', 'icon-180.png', 'icon-192.png', 'icon-512.png'];
 self.addEventListener('install', e => { e.waitUntil(caches.open(V).then(c => c.addAll(FILES))); self.skipWaiting(); });
 self.addEventListener('activate', e => { e.waitUntil(caches.keys().then(ks => Promise.all(ks.filter(k => k !== V).map(k => caches.delete(k))))); self.clients.claim(); });
 self.addEventListener('fetch', e => {
