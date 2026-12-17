@@ -6,9 +6,12 @@ const $ = id => document.getElementById(id);
 const video = $('video'), overlay = $('overlay'), octx = overlay.getContext('2d');
 
 /* ---------- settings ---------- */
-const DEF = { flatten: true, original: false, sound: true, sharp: 5, hold: 8, bw: false, auto: true, zoom: null };
+const APP_VERSION = 5;
+const DEF = { flatten: true, original: false, sound: true, sharp: 5, hold: 4, bw: false, auto: true, zoom: null, v: APP_VERSION };
 let opt = { ...DEF };
 try { opt = { ...DEF, ...JSON.parse(localStorage.getItem('ps-opt') || '{}') }; } catch {}
+// version 5 made capture faster: shorten a hold time saved by an older version
+if ((opt.v || 0) < 5) { opt.hold = Math.min(opt.hold, 4); opt.v = 5; }
 const saveOpt = () => { try { localStorage.setItem('ps-opt', JSON.stringify(opt)); } catch {} };
 
 /* ---------- storage (IndexedDB) ---------- */
@@ -273,21 +276,22 @@ function analyse(now) {
   if (acv.width !== AW || acv.height !== ah) { acv.width = AW; acv.height = ah; }
   actx.drawImage(video, F.fx, F.fy, F.fw, F.fh, 0, 0, AW, ah);
   const px = actx.getImageData(0, 0, AW, ah).data;
-  const r = findPaper(toGray(px, AW * ah), AW, ah);
+  const r = findPaper(toGray(px, AW * ah), AW, ah, px);
 
   if (!r.quad) {
     lostFrames++;
-    if (lostFrames > 4) { smooth = null; stableFrames = 0; peak = 0; lastReason = null; }
+    if (lostFrames > 3) { smooth = null; stableFrames = 0; peak = 0; }
     if (!armed && lostFrames > 6) { armed = true; capturedQuad = null; lastPartialId = null; }
+    if (lostFrames < 3) return;                      // ignore a single missed frame
     drawOverlay(null);
     setMeter(0);
     if (!armed) return setStatus('Saved ✓  Show the next page', 'ok');
-    return setStatus({ close: 'Move back a little', small: 'Move closer to the paper' }[r.reason] || 'Looking for a sheet of paper…');
+    return setStatus({ close: 'Move back a little', small: 'Move closer to the paper', notext: 'No text found on the paper' }[r.reason] || 'No paper detected');
   }
   lostFrames = 0;
   const q = r.quad;
-  // movement since last frame, as a share of the frame width
-  const move = prev ? Math.max(...q.map((p, i) => Math.hypot(p[0] - prev[i][0], p[1] - prev[i][1]))) / AW : 1;
+  // movement against the recent (smoothed) outline, as a share of the frame width
+  const move = smooth ? Math.max(...q.map((p, i) => Math.hypot(p[0] - smooth[i][0], p[1] - smooth[i][1]))) / AW : 1;
   prev = q;
   smooth = smooth ? smooth.map((p, i) => [p[0] * 0.5 + q[i][0] * 0.5, p[1] * 0.5 + q[i][1] * 0.5]) : q.map(p => p.slice());
   const partial = r.reason === 'partial';
@@ -301,19 +305,19 @@ function analyse(now) {
     else { drawOverlay(smooth, 'done'); setMeter(1); return setStatus('Saved ✓  Show the next page', 'ok'); }
   }
 
-  // switching between "whole page" and "part of page" restarts the hold, so a hand moving away is waited for
-  const still = move < 0.012 && lastReason === r.reason;
-  lastReason = r.reason;
+  const still = move < 0.025;
   stableFrames = still ? stableFrames + 1 : 0;
   if (stableFrames === 1) stableSince = now;
-  const sc = F.fw / AW, cx = F.fx + (q[0][0] + q[1][0] + q[2][0] + q[3][0]) / 4 * sc, cy = F.fy + (q[0][1] + q[1][1] + q[2][1] + q[3][1]) / 4 * sc;
-  const sh = stableFrames ? sharpness(cx, cy) : 0;
+  // sharpness is measured where the writing is, at full camera resolution
+  const sc = F.fw / AW, tx = r.text || [(q[0][0] + q[2][0]) / 2, (q[0][1] + q[2][1]) / 2];
+  const sh = stableFrames ? sharpness(F.fx + tx[0] * sc, F.fy + tx[1] * sc) : 0;
   if (stableFrames <= 1) peak = 0;
   peak = Math.max(peak, sh);
-  const need = sharpNeed(), hold = partial ? Math.round(opt.hold * 2) + 8 : opt.hold;   // give time to show the whole page first
-  const sharpOK = sh >= need && sh >= peak * 0.85;
-  // after 3 s held still, accept the sharpest the camera manages, if near the target
-  const lateOK = now - stableSince > 3000 && sh >= need * 0.6 && sh >= peak * 0.9;
+  // as soon as the text is sharp and the phone is still, take it (also when only part of the page shows)
+  const need = sharpNeed(), hold = opt.hold;
+  const sharpOK = sh >= need && sh >= peak * 0.8;
+  // after a moment held still, accept the sharpest the camera manages, if near the target
+  const lateOK = now - stableSince > 1200 && sh >= need * 0.6 && sh >= peak * 0.9;
   const prog = Math.min(1, stableFrames / hold) * 0.6 + Math.min(1, sh / need) * 0.4;
   setMeter(prog);
   const mode = partial ? 'part' : 'seen';
@@ -578,6 +582,18 @@ paintLabels(); paintAuto(); refreshBar();
 // camera was allowed before: open it straight away instead of showing the start button
 if (opt.granted) { $('start').hidden = true; startCamera(); }
 addEventListener('touchstart', () => { try { audio ||= new (window.AudioContext || window.webkitAudioContext)(); audio.resume(); } catch {} }, { once: true, passive: true });
+
+/* reload by itself when a newer version is online (Safari can keep an old copy open for a long time) */
+async function checkUpdate() {
+  try {
+    const r = await fetch('version.json?t=' + Date.now(), { cache: 'no-store' });
+    const { v } = await r.json();
+    if (v > APP_VERSION && !busy) location.reload();
+  } catch {}
+}
+checkUpdate();
+document.addEventListener('visibilitychange', () => { if (!document.hidden) checkUpdate(); });
+$('verLine').textContent = 'Version ' + APP_VERSION;
 
 if ('serviceWorker' in navigator && location.protocol === 'https:') navigator.serviceWorker.register('sw.js').catch(() => {});
 // expose for testing

@@ -246,10 +246,47 @@ function refineQuad(g, w, h, quad) {
   return c.every(Boolean) ? orderCorners(c) : quad;
 }
 
+/* Text on the page: small marks clearly darker than the clean page around them.
+   Returns the share of the page covered by such marks and where most of them are. */
+function textIn(raw, g, w, h, q) {
+  let x0 = w, x1 = 0, y0 = h, y1 = 0;
+  for (const [x, y] of q) { x0 = Math.min(x0, x); x1 = Math.max(x1, x); y0 = Math.min(y0, y); y1 = Math.max(y1, y); }
+  x0 = Math.max(0, Math.floor(x0)); y0 = Math.max(0, Math.floor(y0)); x1 = Math.min(w - 1, Math.ceil(x1)); y1 = Math.min(h - 1, Math.ceil(y1));
+  // shrink the outline a little so the page border itself is not counted as text
+  const cx = (q[0][0] + q[1][0] + q[2][0] + q[3][0]) / 4, cy = (q[0][1] + q[1][1] + q[2][1] + q[3][1]) / 4;
+  const Q = q.map(([x, y]) => [cx + (x - cx) * 0.92, cy + (y - cy) * 0.92]);
+  let inside = 0, marks = 0, sx = 0, sy = 0;
+  for (let y = y0; y <= y1; y++) for (let x = x0; x <= x1; x++) {
+    let ok = true;
+    for (let i = 0; i < 4 && ok; i++) { const a = Q[i], b = Q[(i + 1) % 4]; if ((b[0] - a[0]) * (y - a[1]) - (b[1] - a[1]) * (x - a[0]) < 0) ok = false; }
+    if (!ok) continue;
+    inside++;
+    const p = y * w + x;
+    if (g[p] - raw[p] > 14 && g[p] > 90) { marks++; sx += x; sy += y; }
+  }
+  return { frac: inside ? marks / inside : 0, at: marks ? [sx / marks, sy / marks] : [cx, cy] };
+}
+
+/* average colourfulness (0 grey .. 1 pure colour) of the middle of the outline */
+function colourOf(rgba, w, h, q) {
+  const cx = (q[0][0] + q[1][0] + q[2][0] + q[3][0]) / 4, cy = (q[0][1] + q[1][1] + q[2][1] + q[3][1]) / 4;
+  let sum = 0, n = 0;
+  for (let i = 0; i < 4; i++) for (let k = 1; k <= 5; k++) for (let j = 1; j <= 5; j++) {
+    // sample a grid spread over the outline, pulled 30% towards the centre
+    const a = q[i], b = q[(i + 1) % 4], f = k / 6, x0 = a[0] + (b[0] - a[0]) * f, y0 = a[1] + (b[1] - a[1]) * f;
+    const x = Math.round(cx + (x0 - cx) * j / 7), y = Math.round(cy + (y0 - cy) * j / 7);
+    if (x < 0 || y < 0 || x >= w || y >= h) continue;
+    const p = (y * w + x) * 4, mx = Math.max(rgba[p], rgba[p + 1], rgba[p + 2]), mn = Math.min(rgba[p], rgba[p + 1], rgba[p + 2]);
+    if (mx < 60) continue;                     // text or shadow
+    sum += (mx - mn) / mx; n++;
+  }
+  return n ? sum / n : 0;
+}
+
 /* The page is the bright area that looks most like a sheet. Lighting changes how bright the page is,
    so instead of one fixed brightness cut-off, several are tried and the one giving the biggest,
    most four-sided shape wins. */
-function findPaper(gray, w, h) {
+function findPaper(gray, w, h, rgba) {
   const n = w * h, g = clean(gray, w, h);
   const hist = new Uint32Array(256); for (const v of g) hist[v]++;
   const pct = f => { let a = 0; for (let v = 0; v < 256; v++) { a += hist[v]; if (a >= n * f) return v; } return 255; };
@@ -277,19 +314,30 @@ function findPaper(gray, w, h) {
     const qa = polyArea(quad), fill = Math.min(1, c.cnt / qa), ec = edgeContrast(g, w, h, quad);
     const score = (qa / n) ** 0.6 * fill ** 2 * ec ** 2 * c.spread;
     if (PaperDetect.debug) PaperDetect.debug.push({ t: Math.round(c.t), cnt: c.cnt, qa: Math.round(qa), fill: +fill.toFixed(2), ec: +ec.toFixed(2), sides: c.sides, score: +score.toFixed(4), q: quad.map(p => p.map(Math.round)) });
-    if (!best || score > best.score) best = { quad, rebuilt: c.fit.rebuilt, qa, ha: c.ha, cnt: c.cnt, fill, sides: c.sides, score };
+    if (!best || score > best.score) best = { quad, rebuilt: c.fit.rebuilt, qa, ha: c.ha, cnt: c.cnt, fill, sides: c.sides, score, ec };
   }
-  if (!best) return { reason: 'none' };
+  if (!best || best.ec < 0.35 || best.fill < 0.6) return { reason: 'none' };
   if (best.sides >= 3 && best.cnt > n * 0.75) return { reason: 'close' };
   if (best.fill < 0.6) return { reason: 'shape' };                  // not a sheet
+  // a real page has writing on it; a bright, empty or patterned area is not what we want to photograph
+  const text = textIn(gray, g, w, h, best.quad);
+  if (PaperDetect.debug) PaperDetect.debug.push({ text: +text.frac.toFixed(4), ec: +best.ec.toFixed(2), fill: +best.fill.toFixed(2) });
+  if (text.frac < 0.004 || text.frac > 0.45) return { reason: 'notext', seen: best.quad };
+  // paper is white-ish (a lamp can tint it, but not like a yellow sign or a coloured box)
+  if (rgba && colourOf(rgba, w, h, best.quad) > 0.42) return { reason: 'none' };
   if (best.qa < n * 0.06) return { reason: 'small' };
+  // a thin strip along the edge of the picture is not enough of a page
+  {
+    const q = best.quad, L = i => Math.hypot(q[(i + 1) % 4][0] - q[i][0], q[(i + 1) % 4][1] - q[i][1]);
+    if (Math.min(L(0), L(1), L(2), L(3)) < Math.min(w, h) * 0.22) return { reason: 'small' };
+  }
   const covered = best.rebuilt && best.qa > best.ha * 1.04;
   // cut off only if a corner of the page lies at or beyond the picture's edge (an object on the page
   // that reaches the edge doesn't count)
   const cut = best.quad.some(([x, y]) => x < 1.5 || y < 1.5 || x > w - 1.5 || y > h - 1.5);
   best.sides = cut ? 1 : 0;
-  if (!cut && !covered) return { quad: best.quad, area: best.qa / n, reason: 'ok' };
-  return { quad: best.quad, area: best.qa / n, reason: 'partial', why: best.sides ? 'edge' : 'covered' };
+  if (!cut && !covered) return { quad: best.quad, area: best.qa / n, reason: 'ok', text: text.at };
+  return { quad: best.quad, area: best.qa / n, reason: 'partial', why: best.sides ? 'edge' : 'covered', text: text.at };
 }
 
 return { findPaper, toGray, polyArea, clean, debug: null };
