@@ -1,0 +1,88 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,user-scalable=no">
+<title>Paper Snap</title>
+<meta name="description" content="Point your camera at a sheet of paper and it takes the photo by itself once the image is sharp.">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="Paper Snap">
+<meta name="theme-color" content="#000000">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="apple-touch-icon" href="icon-180.png">
+<link rel="icon" href="icon-192.png">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<main id="cam">
+  <video id="video" playsinline muted autoplay></video>
+  <canvas id="overlay"></canvas>
+  <div id="flash"></div>
+
+  <header id="top">
+    <div id="status" role="status">Starting camera…</div>
+    <div id="meter" aria-hidden="true"><i id="meterFill"></i></div>
+  </header>
+
+  <div id="start">
+    <h1>Paper Snap</h1>
+    <p>Hold your iPhone over a sheet of paper. When the page is found and the picture is sharp, it takes the photo by itself.</p>
+    <button id="startBtn" class="big">Open camera</button>
+    <p id="startErr" class="err"></p>
+  </div>
+
+  <footer id="bar">
+    <button id="galleryBtn" class="thumb" aria-label="Open saved photos"><img id="lastThumb" alt=""><span id="count">0</span></button>
+    <button id="shutter" aria-label="Take photo now"><span></span></button>
+    <button id="autoBtn" class="pill on" aria-pressed="true">Auto</button>
+  </footer>
+</main>
+
+<section id="gallery" hidden>
+  <header class="sheetHead">
+    <button id="closeGallery" class="link">Done</button>
+    <h2>Photos</h2>
+    <button id="settingsBtn" class="link">Settings</button>
+  </header>
+  <p class="hint">Tap a photo, then use Share → Save Image to put it in your Photos app.</p>
+  <div id="grid"></div>
+  <div class="row">
+    <button id="shareAll" class="big">Share all</button>
+    <button id="clearAll" class="big ghost">Delete all</button>
+  </div>
+</section>
+
+<section id="viewer" hidden>
+  <header class="sheetHead">
+    <button id="closeViewer" class="link">Back</button>
+    <h2>Photo</h2>
+    <button id="deleteOne" class="link danger">Delete</button>
+  </header>
+  <img id="viewImg" alt="Captured page">
+  <div class="row">
+    <button id="shareOne" class="big">Share / Save</button>
+  </div>
+</section>
+
+<section id="settings" hidden>
+  <header class="sheetHead">
+    <span></span>
+    <h2>Settings</h2>
+    <button id="closeSettings" class="link">Done</button>
+  </header>
+  <label class="set"><span>Straighten and crop the page</span><input type="checkbox" id="optFlatten" checked></label>
+  <label class="set"><span>Keep the original photo too</span><input type="checkbox" id="optOriginal"></label>
+  <label class="set"><span>Shutter sound</span><input type="checkbox" id="optSound" checked></label>
+  <label class="set col"><span>Sharpness needed: <b id="sharpVal"></b></span><input type="range" id="optSharp" min="1" max="10" step="1" value="5"></label>
+  <label class="set col"><span>Hold still for: <b id="holdVal"></b></span><input type="range" id="optHold" min="2" max="20" step="1" value="8"></label>
+  <label class="set"><span>Black-and-white document look</span><input type="checkbox" id="optBW"></label>
+  <p class="hint">Photos are kept only on this phone, inside this app. Nothing is uploaded.</p>
+</section>
+
+<div id="toast" role="alert" hidden></div>
+
+<script src="app.js"></script>
+</body>
+</html>
