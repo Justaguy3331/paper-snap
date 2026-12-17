@@ -78,18 +78,41 @@ async function buildLenses() {
   lenses = L;
   renderLenses();
 }
-function currentLens() { return lenses?.find(l => l.name === opt.lens) || lenses?.find(l => l.name === '1×') || { name: '1×', dev: null, rel: 1 }; }
+const REL = { '0.5': 1, '0.6': 1.2, '1×': 1, '2': 2 };
+function currentLens() {
+  // before the camera list is known, reuse the camera remembered from last time (saves a second permission prompt)
+  if (!lenses) return { name: opt.lens, dev: opt.lensDev || null, rel: REL[opt.lens] || 1 };
+  return lenses.find(l => l.name === opt.lens) || lenses.find(l => l.name === '1×');
+}
 function renderLenses() {
   const box = $('lenses'); box.textContent = '';
   for (const l of lenses || []) {
     const b = document.createElement('button');
     b.textContent = l.name; b.className = l.name === currentLens().name ? 'on' : '';
     b.setAttribute('aria-label', 'Zoom ' + l.name.replace('×', '') + 'x');
-    b.onclick = () => { if (opt.lens === l.name) return; opt.lens = l.name; saveOpt(); renderLenses(); switchLens(); };
+    b.onclick = () => { if (opt.lens === l.name) return; opt.lens = l.name; opt.lensDev = l.dev; saveOpt(); renderLenses(); switchLens(); };
     box.append(b);
   }
 }
-async function switchLens() { stopCamera(); await startCamera(); }
+async function switchLens() {
+  const tr = stream?.getVideoTracks()[0], lens = currentLens();
+  // same camera, other zoom: no need to reopen the camera (and no new permission prompt)
+  if (tr && tr.readyState === 'live' && (!lens.dev || lens.dev === tr.getSettings().deviceId)) { await applyZoom(tr, lens); resetTrack(); return; }
+  stopCamera(); await startCamera();
+}
+async function applyZoom(tr, lens) {
+  // use the camera's own zoom if it has one, otherwise crop the picture
+  dz = 1;
+  const caps = tr.getCapabilities?.() || {};
+  try {
+    if (caps.zoom && caps.zoom.max > caps.zoom.min) {
+      const z = Math.min(caps.zoom.max, caps.zoom.min * lens.rel);
+      await tr.applyConstraints({ advanced: [{ zoom: z }] });
+      dz = lens.rel * caps.zoom.min / z;   // any part the camera could not do
+    } else dz = lens.rel;
+  } catch { dz = lens.rel; }
+  video.style.transform = dz > 1.001 ? `scale(${dz})` : '';
+}
 
 async function startCamera() {
   if (starting) return;
@@ -110,30 +133,24 @@ async function openCamera() {
       video: lens.dev ? { ...base, deviceId: { exact: lens.dev } } : { ...base, facingMode: { ideal: 'environment' } }
     });
   } catch (e) {
-    if (lens.dev && e.name !== 'NotAllowedError') { opt.lens = '1×'; saveOpt(); lenses = null; return openCamera(); }
+    if (lens.dev && e.name !== 'NotAllowedError') { opt.lens = '1×'; opt.lensDev = null; saveOpt(); lenses = null; return openCamera(); }
+    opt.granted = false; saveOpt();
     $('startErr').textContent = e.name === 'NotAllowedError'
       ? 'Camera access was blocked. In Settings → Safari → Camera, choose Allow, then try again.'
       : 'Could not open the camera (' + e.name + ').';
     $('start').hidden = false;
     return;
   }
+  opt.granted = true; saveOpt();
+  const tr = stream.getVideoTracks()[0];
   if (!lenses) {
     await buildLenses();
     const want = currentLens();
-    if (want.name !== lens.name || (want.dev && want.dev !== stream.getVideoTracks()[0].getSettings().deviceId)) { stopCamera(); return openCamera(); }
+    if (want.dev !== opt.lensDev) { opt.lensDev = want.dev; saveOpt(); }
+    if (want.dev && want.dev !== tr.getSettings().deviceId) { stopCamera(); return openCamera(); }
   }
-  // zoom: use the camera's own zoom if it has one, otherwise crop the picture
-  dz = 1;
-  const tr = stream.getVideoTracks()[0], caps = tr.getCapabilities?.() || {};
-  try {
-    if (caps.zoom && caps.zoom.max > caps.zoom.min) {
-      const z = Math.min(caps.zoom.max, caps.zoom.min * lens.rel);
-      await tr.applyConstraints({ advanced: [{ zoom: z }] });
-      dz = lens.rel * caps.zoom.min / z;   // any part the camera could not do
-    } else dz = lens.rel;
-  } catch { dz = lens.rel; }
-  try { if (caps.focusMode?.includes('continuous')) await tr.applyConstraints({ advanced: [{ focusMode: 'continuous' }] }); } catch {}
-  video.style.transform = dz > 1.001 ? `scale(${dz})` : '';
+  await applyZoom(tr, currentLens());
+  try { if (tr.getCapabilities?.().focusMode?.includes('continuous')) await tr.applyConstraints({ advanced: [{ focusMode: 'continuous' }] }); } catch {}
   video.srcObject = stream;
   await video.play().catch(() => {});
   $('start').hidden = true;
@@ -153,8 +170,8 @@ function stopCamera() {
 }
 document.addEventListener('visibilitychange', () => {
   // only work while the camera screen is actually open
-  if (document.hidden) { if (stream) { stopCamera(); wasRunning = true; } }
-  else if (wasRunning && $('gallery').hidden && $('viewer').hidden && $('settings').hidden) { wasRunning = false; startCamera(); }
+  if (document.hidden) { if (stream) { stopCamera(); wasRunning = true; } }   // stopping first avoids a new prompt on return
+  else if (wasRunning) { wasRunning = false; if ($('gallery').hidden && $('viewer').hidden && $('settings').hidden) startCamera(); }
 });
 let wasRunning = false;
 
@@ -239,7 +256,7 @@ function minAngle(q) {
 /* Find the paper in a grayscale image.
    Returns {quad, area, reason}: reason "ok" is a whole, clean sheet; "partial" means part of it is
    covered or outside the picture, and quad is then the best outline of what is visible. */
-function findPaper(gray, w, h) {
+function findPaper(gray, w, h, rgba) {
   const g = boxBlur(gray, w, h), n = w * h;
   let th = otsu(g);
   // the paper must be clearly brighter than the background
@@ -249,14 +266,19 @@ function findPaper(gray, w, h) {
   const mHi = sHi / cHi, mLo = sLo / cLo;
   if (mHi - mLo < 28 || mHi < 90) return { reason: 'contrast' };
   let R = region(g, w, h, th);
-  // a hand or other mid-bright thing can merge with the paper: if the region holds two clear
-  // brightness levels, keep only the brighter one (the paper)
-  {
+  // a hand can merge with the paper. If the region holds two brightness levels and the darker one is
+  // skin-coloured (not a grey shadow on the paper), keep only the brighter one (the paper)
+  if (rgba) {
     const vals = new Uint8Array(R.best); let k = 0;
     for (let i = 0; i < n; i++) if (R.lab[i] === R.bestLab) vals[k++] = g[i];
-    const t2 = otsu(vals); let a = 0, ca = 0, b2 = 0, cb = 0;
-    for (const v of vals) if (v > t2) { a += v; ca++; } else { b2 += v; cb++; }
-    if (ca > n * 0.08 && cb > R.best * 0.08 && a / ca - b2 / (cb || 1) > 40) { th = t2; R = region(g, w, h, th); }
+    const t2 = otsu(vals); let a = 0, ca = 0, b2 = 0, cb = 0, za = 0, zb = 0;
+    for (let i = 0; i < n; i++) {
+      if (R.lab[i] !== R.bestLab) continue;
+      const j = i * 4, mx = Math.max(rgba[j], rgba[j + 1], rgba[j + 2]), mn = Math.min(rgba[j], rgba[j + 1], rgba[j + 2]), z = (mx - mn) / (mx || 1);
+      if (g[i] > t2) { a += g[i]; ca++; za += z; } else { b2 += g[i]; cb++; zb += z; }
+    }
+    const skin = cb && zb / cb > 0.18 && zb / cb - za / (ca || 1) > 0.08;
+    if (skin && ca > n * 0.08 && cb > R.best * 0.08 && a / ca - b2 / (cb || 1) > 30) { th = t2; R = region(g, w, h, th); }
   }
   const { lab, bestLab, best, touch } = R;
   if (best < n * 0.08) return { reason: 'small' };
@@ -368,13 +390,13 @@ function analyse(now) {
   const F = frameRect(), ah = Math.round(AW * F.fh / F.fw);
   if (acv.width !== AW || acv.height !== ah) { acv.width = AW; acv.height = ah; }
   actx.drawImage(video, F.fx, F.fy, F.fw, F.fh, 0, 0, AW, ah);
-  const gray = toGray(actx.getImageData(0, 0, AW, ah).data, AW * ah);
-  const r = findPaper(gray, AW, ah);
+  const px = actx.getImageData(0, 0, AW, ah).data;
+  const r = findPaper(toGray(px, AW * ah), AW, ah, px);
 
   if (!r.quad) {
     lostFrames++;
     if (lostFrames > 4) { smooth = null; stableFrames = 0; peak = 0; lastReason = null; }
-    if (!armed && lostFrames > 6) { armed = true; capturedQuad = null; }
+    if (!armed && lostFrames > 6) { armed = true; capturedQuad = null; lastPartialId = null; }
     drawOverlay(null);
     setMeter(0);
     if (!armed) return setStatus('Saved ✓  Show the next page', 'ok');
@@ -391,7 +413,9 @@ function analyse(now) {
   if (!armed) {
     // wait until a different page (or the same page moved a lot) is shown
     const d = capturedQuad ? Math.max(...q.map((p, i) => Math.hypot(p[0] - capturedQuad[i][0], p[1] - capturedQuad[i][1]))) / AW : 1;
-    if (d > 0.18) { armed = true; capturedQuad = null; resetTrack(); }
+    // after a "what's visible" photo, a clean view of the whole page replaces it
+    if (d > 0.18) lastPartialId = null;   // a different page: keep the earlier photo
+    if (d > 0.18 || (lastPartialId && !partial)) { armed = true; capturedQuad = null; resetTrack(); }
     else { drawOverlay(smooth, 'done'); setMeter(1); return setStatus('Saved ✓  Show the next page', 'ok'); }
   }
 
@@ -404,7 +428,7 @@ function analyse(now) {
   const sh = stableFrames ? sharpness(cx, cy) : 0;
   if (stableFrames <= 1) peak = 0;
   peak = Math.max(peak, sh);
-  const need = sharpNeed(), hold = partial ? Math.round(opt.hold * 1.6) + 4 : opt.hold;
+  const need = sharpNeed(), hold = partial ? Math.round(opt.hold * 2) + 8 : opt.hold;   // give time to show the whole page first
   const sharpOK = sh >= need && sh >= peak * 0.85;
   // after 3 s held still, accept the sharpest the camera manages, if near the target
   const lateOK = now - stableSince > 3000 && sh >= need * 0.6 && sh >= peak * 0.9;
@@ -415,7 +439,7 @@ function analyse(now) {
   if (stableFrames < hold) { drawOverlay(smooth, mode); return setStatus(hint, partial ? 'warn' : ''); }
   if (!(sharpOK || lateOK)) { drawOverlay(smooth, mode); return setStatus('Focusing…', 'warn'); }
   drawOverlay(smooth, 'go');
-  if (opt.auto) capture(q.map(p => [p[0] * sc, p[1] * sc]));
+  if (opt.auto) capture(q.map(p => [p[0] * sc, p[1] * sc]), partial);
   else setStatus('Ready: tap the button', 'ok');
 }
 
@@ -426,7 +450,7 @@ function drawOverlay(q, mode) {
   octx.setTransform(dpr, 0, 0, dpr, 0, 0);
   octx.clearRect(0, 0, W, H);
   if (!q) return;
-  const F = frameRect(), s = Math.max(W / F.vw, H / F.vh) * dz, ox = (W - F.vw * s) / 2, oy = (H - F.vh * s) / 2, k = F.fw / AW;
+  const F = frameRect(), s = Math.min(W / F.vw, H / F.vh) * dz, ox = (W - F.vw * s) / 2, oy = (H - F.vh * s) / 2, k = F.fw / AW;
   const pts = q.map(p => [ox + (F.fx + p[0] * k) * s, oy + (F.fy + p[1] * k) * s]);
   const col = { go: '#2ee06a', done: '#2ee06a', part: '#ff9f1a' }[mode] || '#ffd400';
   octx.beginPath(); pts.forEach((p, i) => i ? octx.lineTo(...p) : octx.moveTo(...p)); octx.closePath();
@@ -437,7 +461,8 @@ function drawOverlay(q, mode) {
 }
 
 /* ---------- capture ---------- */
-async function capture(roughQuad) {
+let lastPartialId = null;               // last photo that was only part of a page
+async function capture(roughQuad, partial = false) {
   if (busy) return;
   busy = true;
   const F = frameRect(), vw = Math.round(F.fw), vh = Math.round(F.fh);
@@ -453,8 +478,14 @@ async function capture(roughQuad) {
       const RW = 640, rh = Math.round(RW * vh / vw), rc = document.createElement('canvas');
       rc.width = RW; rc.height = rh;
       const rctx = rc.getContext('2d', { willReadFrequently: true }); rctx.drawImage(full, 0, 0, RW, rh);
-      const r = findPaper(toGray(rctx.getImageData(0, 0, RW, rh).data, RW * rh), RW, rh);
-      if (r.quad) quad = r.quad.map(p => [p[0] * vw / RW, p[1] * vw / RW]);
+      const px = rctx.getImageData(0, 0, RW, rh).data;
+      const r = findPaper(toGray(px, RW * rh), RW, rh, px);
+      // use the sharper outline only if it agrees with what the live view saw
+      if (r.quad) {
+        const q2 = r.quad.map(p => [p[0] * vw / RW, p[1] * vw / RW]);
+        const ratio = quad ? polyArea(q2) / polyArea(quad) : 1;
+        if (ratio > 0.9 && ratio < 1.15) quad = q2;
+      }
     }
     let out = full;
     if (opt.flatten && quad) out = warp(fctx, vw, vh, quad);
@@ -462,7 +493,13 @@ async function capture(roughQuad) {
     const blob = await new Promise(r => out.toBlob(r, 'image/jpeg', 0.92));
     const thumb = await makeThumb(out);
     const rec = { t: Date.now(), blob, thumb, w: out.width, h: out.height, saved: false };
-    await addShot(rec);
+    const id = await addShot(rec);
+    // the whole page after a partial photo of it: drop the partial one if it wasn't saved yet
+    if (lastPartialId && !partial) {
+      const old = shots.find(x => x.id === lastPartialId);
+      if (old && old.saved === false) await delShot(lastPartialId);
+    }
+    lastPartialId = partial ? id : null;
     if (opt.original && out !== full) {
       const ob = await new Promise(r => full.toBlob(r, 'image/jpeg', 0.9));
       await addShot({ t: Date.now(), blob: ob, thumb: await makeThumb(full), w: vw, h: vh, original: true, saved: false });
@@ -478,7 +515,7 @@ async function capture(roughQuad) {
 
 /* perspective-correct the page into a flat rectangle */
 function warp(ctx, vw, vh, q) {
-  const inset = 0.004;                  // trim a hair of background at the edges
+  const inset = -0.008;                 // grow the outline a little, so no edge of the page is lost
   const c = q.map(p => p.slice()), cx = c.reduce((s, p) => s + p[0], 0) / 4, cy = c.reduce((s, p) => s + p[1], 0) / 4;
   c.forEach(p => { p[0] += (cx - p[0]) * inset * 2; p[1] += (cy - p[1]) * inset * 2; });
   const d = (a, b) => Math.hypot(a[0] - b[0], a[1] - b[1]);
@@ -599,12 +636,13 @@ async function share(files) {
   return true;
 }
 function showPanel(id) {
-  stopCamera();
+  running = false;                      // pause; keep the camera open so iPhone doesn't ask again
   for (const p of ['gallery', 'viewer', 'settings']) $(p).hidden = p !== id && !(id === 'viewer' && p === 'gallery');
 }
 function backToCamera() {
   for (const p of ['gallery', 'viewer', 'settings']) $(p).hidden = true;
-  startCamera();
+  if (stream?.getVideoTracks()[0]?.readyState === 'live') { running = true; resetTrack(); loop(); }
+  else startCamera();
 }
 
 /* ---------- wire up ---------- */
@@ -649,6 +687,9 @@ function paintLabels() {
 bind('optFlatten', 'flatten'); bind('optOriginal', 'original'); bind('optSound', 'sound'); bind('optBW', 'bw');
 bind('optSharp', 'sharp', true); bind('optHold', 'hold', true);
 paintLabels(); paintAuto(); refreshBar();
+// camera was allowed before: open it straight away instead of showing the start button
+if (opt.granted) { $('start').hidden = true; startCamera(); }
+addEventListener('touchstart', () => { try { audio ||= new (window.AudioContext || window.webkitAudioContext)(); audio.resume(); } catch {} }, { once: true, passive: true });
 
 if ('serviceWorker' in navigator && location.protocol === 'https:') navigator.serviceWorker.register('sw.js').catch(() => {});
 // expose for testing
