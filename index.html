@@ -13,7 +13,7 @@
 <link rel="manifest" href="manifest.webmanifest">
 <link rel="apple-touch-icon" href="icon-180.png">
 <link rel="icon" href="icon-192.png">
-<link rel="stylesheet" href="style.css?v=5">
+<link rel="stylesheet" href="style.css?v=6">
 </head>
 <body>
 <main id="cam">
@@ -37,6 +37,7 @@
     <div id="above">
       <button id="saveBtn" class="savePill" hidden>Save to Photos</button>
       <div id="lenses" role="group" aria-label="Zoom"></div>
+      <div id="modes" role="tablist" aria-label="Mode"><button data-mode="page" role="tab">Page</button><button data-mode="letters" role="tab">Letters</button></div>
     </div>
     <button id="galleryBtn" class="thumb" aria-label="Open saved photos"><img id="lastThumb" alt=""><span id="count">0</span></button>
     <button id="shutter" aria-label="Take photo now"><span></span></button>
@@ -88,7 +89,7 @@
 
 <div id="toast" role="alert" hidden></div>
 
-<script src="detect.js?v=5"></script>
-<script src="app.js?v=5"></script>
+<script src="detect.js?v=6"></script>
+<script src="app.js?v=6"></script>
 </body>
 </html>

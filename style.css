@@ -61,3 +61,6 @@ section{position:fixed;inset:0;background:var(--sheet);overflow-y:auto;padding:0
 #toast{position:fixed;left:50%;top:calc(env(safe-area-inset-top) + 80px);transform:translateX(-50%);padding:10px 16px;border-radius:12px;background:#000d;font-weight:600;z-index:9;max-width:90vw;text-align:center}
 [hidden]{display:none!important}
 @media (prefers-reduced-motion:reduce){*{transition:none!important}}
+#modes{display:flex;gap:22px}
+#modes button{min-height:36px;padding:0 6px;font-weight:700;font-size:15px;color:#ffffffb0}
+#modes button.on{color:var(--accent)}

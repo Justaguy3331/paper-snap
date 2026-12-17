@@ -340,5 +340,59 @@ function findPaper(gray, w, h, rgba) {
   return { quad: best.quad, area: best.qa / n, reason: 'partial', why: best.sides ? 'edge' : 'covered', text: text.at };
 }
 
-return { findPaper, toGray, polyArea, clean, debug: null };
+/* ---- letters anywhere in the picture (Letters mode) ----
+   Letters are small marks that differ sharply from what's right around them: dark on light
+   (printed text) or light on dark (screens, signs). The picture is split into small cells; a cell
+   holds text when a fair share of it is such marks, and text cells come in groups (words, lines). */
+function findText(gray, w, h) {
+  const k = Math.max(1, Math.round(w / 160));
+  let c = gray, o = gray;
+  for (let i = 0; i < k; i++) c = rank3(c, w, h, true);
+  for (let i = 0; i < k; i++) c = rank3(c, w, h, false);        // closing: dark marks filled in
+  for (let i = 0; i < k; i++) o = rank3(o, w, h, false);
+  for (let i = 0; i < k; i++) o = rank3(o, w, h, true);         // opening: light marks removed
+  const C = Math.max(8, Math.round(w / 26)), cw = Math.floor(w / C), ch = Math.floor(h / C);
+  const dens = new Float32Array(cw * ch);
+  for (let cy = 0; cy < ch; cy++) for (let cx = 0; cx < cw; cx++) {
+    let marks = 0, mn = 255, mx = 0;
+    for (let y = cy * C; y < cy * C + C; y++) for (let x = cx * C; x < cx * C + C; x++) {
+      const p = y * w + x, v = gray[p];
+      if (v < mn) mn = v; if (v > mx) mx = v;
+      if (c[p] - v > 22 || v - o[p] > 22) marks++;
+    }
+    const d = marks / (C * C);
+    dens[cy * cw + cx] = mx - mn > 50 && d >= 0.04 && d <= 0.5 ? d : 0;
+  }
+  // keep cells that have a text neighbour, then find the biggest group
+  const keep = new Uint8Array(cw * ch);
+  for (let y = 0; y < ch; y++) for (let x = 0; x < cw; x++) {
+    if (!dens[y * cw + x]) continue;
+    let nb = 0;
+    for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) {
+      if (!dx && !dy) continue;
+      const X = x + dx, Y = y + dy;
+      if (X >= 0 && Y >= 0 && X < cw && Y < ch && dens[Y * cw + X]) nb++;
+    }
+    if (nb >= 1) keep[y * cw + x] = 1;
+  }
+  const lab = new Int32Array(cw * ch), cells = [];
+  let best = null, cur = 0;
+  for (let i = 0; i < cw * ch; i++) {
+    if (!keep[i]) continue;
+    cells.push([(i % cw) * C, ((i / cw) | 0) * C]);
+    if (lab[i]) continue;
+    cur++; const st = [i]; lab[i] = cur; let n = 0, sx = 0, sy = 0;
+    while (st.length) {
+      const p = st.pop(), x = p % cw, y = (p / cw) | 0; n++; sx += x; sy += y;
+      for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) {
+        const X = x + dx, Y = y + dy, q = Y * cw + X;
+        if (X >= 0 && Y >= 0 && X < cw && Y < ch && keep[q] && !lab[q]) { lab[q] = cur; st.push(q); }
+      }
+    }
+    if (!best || n > best.n) best = { n, at: [(sx / n + 0.5) * C, (sy / n + 0.5) * C] };
+  }
+  return { found: cells.length >= 5 && best && best.n >= 3, cells, C, at: best ? best.at : null, count: cells.length };
+}
+
+return { findPaper, findText, toGray, polyArea, clean, debug: null };
 })();
