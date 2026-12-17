@@ -34,6 +34,10 @@
   </div>
 
   <footer id="bar">
+    <div id="above">
+      <button id="saveBtn" class="savePill" hidden>Save to Photos</button>
+      <div id="lenses" role="group" aria-label="Zoom"></div>
+    </div>
     <button id="galleryBtn" class="thumb" aria-label="Open saved photos"><img id="lastThumb" alt=""><span id="count">0</span></button>
     <button id="shutter" aria-label="Take photo now"><span></span></button>
     <button id="autoBtn" class="pill on" aria-pressed="true">Auto</button>
@@ -46,10 +50,10 @@
     <h2>Photos</h2>
     <button id="settingsBtn" class="link">Settings</button>
   </header>
-  <p class="hint">Tap a photo, then use Share → Save Image to put it in your Photos app.</p>
+  <p class="hint">iPhone only lets web apps save to Photos through the share sheet: tap "Save all to Photos", then "Save Images".</p>
   <div id="grid"></div>
   <div class="row">
-    <button id="shareAll" class="big">Share all</button>
+    <button id="shareAll" class="big">Save all to Photos</button>
     <button id="clearAll" class="big ghost">Delete all</button>
   </div>
 </section>
@@ -62,7 +66,7 @@
   </header>
   <img id="viewImg" alt="Captured page">
   <div class="row">
-    <button id="shareOne" class="big">Share / Save</button>
+    <button id="shareOne" class="big">Save to Photos / Share</button>
   </div>
 </section>
 
