@@ -6,12 +6,14 @@ const $ = id => document.getElementById(id);
 const video = $('video'), overlay = $('overlay'), octx = overlay.getContext('2d');
 
 /* ---------- settings ---------- */
-const APP_VERSION = 10;
-const DEF = { flatten: true, original: false, sound: true, sharp: 5, hold: 4, cool: 3, bw: false, auto: true, zoom: null, mode: 'page', v: APP_VERSION };
+const APP_VERSION = 11;
+const DEF = { flatten: true, original: false, sound: true, sharp: 5, hold: 2, cool: 3, bw: false, auto: true, zoom: null, mode: 'page', v: APP_VERSION };
 let opt = { ...DEF };
 try { opt = { ...DEF, ...JSON.parse(localStorage.getItem('ps-opt') || '{}') }; } catch {}
 // version 5 made capture faster: shorten a hold time saved by an older version
 if ((opt.v || 0) < 5) { opt.hold = Math.min(opt.hold, 4); opt.v = 5; }
+// version 11 is less strict about holding still
+if ((opt.v || 0) < 11) { opt.hold = Math.min(opt.hold, 2); opt.v = 11; }
 const saveOpt = () => { try { localStorage.setItem('ps-opt', JSON.stringify(opt)); } catch {} };
 
 /* ---------- storage (IndexedDB) ---------- */
@@ -332,7 +334,7 @@ function analyse(now) {
     else { drawOverlay(smooth, 'done'); setMeter(1); return coolLeft(now) ? coolStatus(now) : setStatus('Saved ✓  Show the next page', 'ok'); }
   }
 
-  const still = move < 0.025;
+  const still = move < 0.04;                 // a little hand shake is fine; blur is caught by the sharpness check
   stableFrames = still ? stableFrames + 1 : 0;
   if (stableFrames === 1) stableSince = now;
   // sharpness is measured where the writing is, at full camera resolution
@@ -361,22 +363,62 @@ function analyse(now) {
 const TW = 320;                          // analysis width for letters (they need more detail than a page outline)
 const tcv = document.createElement('canvas'), tctx = tcv.getContext('2d', { willReadFrequently: true });
 let snapPrev = null, snapShot = null, noTextFrames = 0, textFrames = 0;
-/* a coarse copy of the picture, to tell whether the phone or the scene moved */
-function snap(g) { const o = new Uint8Array(Math.ceil(g.length / 7)); for (let i = 0, j = 0; i < g.length; i += 7, j++) o[j] = g[i]; return o; }
-function diff(a, b) { if (!a || !b || a.length !== b.length) return 255; let s = 0; for (let i = 0; i < a.length; i++) s += Math.abs(a[i] - b[i]); return s / a.length; }
+/* the picture in coarse blocks, to tell whether the phone or the scene moved. Single pixels would
+   call a tiny hand shake over small print a big change, so only blocks are compared */
+function blocks(g, w, h, b) {
+  const bw = (w / b) | 0, bh = (h / b) | 0, d = new Float32Array(bw * bh);
+  for (let y = 0; y < bh * b; y++) { const r = y * w, o = ((y / b) | 0) * bw; for (let x = 0; x < bw * b; x++) d[o + ((x / b) | 0)] += g[r + x]; }
+  for (let i = 0; i < d.length; i++) d[i] /= b * b;
+  return { d, w: bw, h: bh };
+}
+function bdiff(a, b) {
+  if (!a || !b || a.w !== b.w || a.h !== b.h) return 255;
+  let s = 0;
+  for (let i = 0; i < a.d.length; i++) s += Math.abs(a.d[i] - b.d[i]);
+  return s / a.d.length;
+}
+/* Is this still the text that was just photographed? Compares 16 px blocks, letting the picture
+   shift up to 16 px in any direction (a shaky hand), and ignoring overall brightness changes. */
+const SB = 16, SM = 16;
+function sceneSnap(g, w, h) {
+  const W1 = w + 1, I = new Float64Array(W1 * (h + 1));
+  for (let y = 0; y < h; y++) { let r = 0; for (let x = 0; x < w; x++) { r += g[y * w + x]; I[(y + 1) * W1 + x + 1] = I[y * W1 + x + 1] + r; } }
+  const nx = ((w - 2 * SM) / SB) | 0, ny = ((h - 2 * SM) / SB) | 0;
+  const grid = (ox, oy) => {
+    const d = new Float32Array(nx * ny); let m = 0;
+    for (let j = 0; j < ny; j++) for (let i = 0; i < nx; i++) {
+      const x0 = SM + ox + i * SB, y0 = SM + oy + j * SB, x1 = x0 + SB, y1 = y0 + SB;
+      m += d[j * nx + i] = (I[y1 * W1 + x1] - I[y0 * W1 + x1] - I[y1 * W1 + x0] + I[y0 * W1 + x0]) / (SB * SB);
+    }
+    m /= d.length; for (let k = 0; k < d.length; k++) d[k] -= m;
+    return d;
+  };
+  return { w, h, grid };
+}
+function sameScene(snap0, now) {
+  if (!snap0 || snap0.w !== now.w || snap0.h !== now.h) return false;
+  const ref = snap0.ref || (snap0.ref = snap0.grid(0, 0));
+  let best = 255;
+  for (let oy = -SM; oy <= SM; oy += 4) for (let ox = -SM; ox <= SM; ox += 4) {
+    const d = now.grid(ox, oy); let s = 0;
+    for (let k = 0; k < d.length; k++) s += Math.abs(d[k] - ref[k]);
+    if (s / d.length < best) best = s / d.length;
+  }
+  return best < 7;
+}
 
 function analyseLetters(now) {
   const F = frameRect(), th = Math.round(TW * F.fh / F.fw);
   if (tcv.width !== TW || tcv.height !== th) { tcv.width = TW; tcv.height = th; }
   tctx.drawImage(video, F.fx, F.fy, F.fw, F.fh, 0, 0, TW, th);
   const gray = toGray(tctx.getImageData(0, 0, TW, th).data, TW * th);
-  const r = PaperDetect.findText(gray, TW, th), sn = snap(gray), mv = diff(sn, snapPrev);
-  snapPrev = sn;
+  const r = PaperDetect.findText(gray, TW, th), b8 = blocks(gray, TW, th, 8), mv = bdiff(b8, snapPrev);
+  snapPrev = b8;
   noTextFrames = r.found ? 0 : noTextFrames + 1;
   textFrames = r.found ? textFrames + 1 : 0;
   if (!armed) {
     // after a photo, wait for something new: the picture changed a lot, or the letters went away
-    if (diff(sn, snapShot) > 14 || noTextFrames > 6) { armed = true; snapShot = null; resetTrack(); }
+    if (noTextFrames > 6 || !sameScene(snapShot, sceneSnap(gray, TW, th))) { armed = true; snapShot = null; resetTrack(); }
     else { drawCells(r); setMeter(1); return coolLeft(now) ? coolStatus(now) : setStatus('Saved ✓  Show the next text', 'ok'); }
   }
   if (!r.found) {
@@ -385,7 +427,7 @@ function analyseLetters(now) {
     return;
   }
   // a few sharp letters are enough: no waiting, take it the moment they are crisp
-  const still = mv < 6;
+  const still = mv < 12;                     // a little hand shake is fine; blur is caught by the sharpness check
   stableFrames = still ? stableFrames + 1 : 0;
   if (stableFrames === 1) stableSince = now;
   const sc = F.fw / TW, sh = still ? sharpness(F.fx + r.at[0] * sc, F.fy + r.at[1] * sc, r.lh) : 0;
@@ -402,7 +444,7 @@ function analyseLetters(now) {
     return setStatus('Focusing on the letters…', 'warn');
   }
   if (opt.auto && coolLeft(now)) return coolStatus(now);
-  if (opt.auto) { snapShot = sn; capture(null, false, true); }
+  if (opt.auto) { snapShot = sceneSnap(gray, TW, th); capture(null, false, true); }
   else setStatus('Ready: tap the button', 'ok');
 }
 /* mark where letters were found */
