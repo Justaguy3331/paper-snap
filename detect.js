@@ -33,6 +33,32 @@ function rank3(g, w, h, max) {
   }
   return o;
 }
+function rank5(g, w, h, max) {
+  // 5×5 max (or min) in two passes: the same as a 3×3 one applied twice
+  const t = new Uint8Array(g.length), o = new Uint8Array(g.length), W = w - 1, H = h - 1;
+  const s = max ? 1 : -1, b = max ? 0 : 255;       // min(a, b) = 255 - max(255 - a, 255 - b)
+  for (let y = 0; y < h; y++) {
+    const r = y * w;
+    for (let x = 0; x < w; x++) {
+      let m = s * g[r + (x > 1 ? x - 2 : 0)], v = s * g[r + (x ? x - 1 : 0)];
+      if (v > m) m = v; v = s * g[r + x]; if (v > m) m = v;
+      v = s * g[r + (x < W ? x + 1 : W)]; if (v > m) m = v;
+      v = s * g[r + (x < W - 1 ? x + 2 : W)]; if (v > m) m = v;
+      t[r + x] = s * m;
+    }
+  }
+  for (let y = 0; y < h; y++) {
+    const r = y * w, u2 = (y > 1 ? y - 2 : 0) * w, u1 = (y ? y - 1 : 0) * w, d1 = (y < H ? y + 1 : H) * w, d2 = (y < H - 1 ? y + 2 : H) * w;
+    for (let x = 0; x < w; x++) {
+      let m = s * t[u2 + x], v = s * t[u1 + x];
+      if (v > m) m = v; v = s * t[r + x]; if (v > m) m = v;
+      v = s * t[d1 + x]; if (v > m) m = v;
+      v = s * t[d2 + x]; if (v > m) m = v;
+      o[r + x] = s * m;
+    }
+  }
+  return o;
+}
 function blur(g, w, h) {
   const o = g.slice();
   for (let y = 1; y < h - 1; y++) for (let x = 1; x < w - 1; x++) {
@@ -346,14 +372,24 @@ function findPaper(gray, w, h, rgba) {
    desk, fabric or a keyboard edge has marks too. Writing is recognised by its order: marks of
    similar height sitting side by side in a row, like letters on a line. */
 function textAt(gray, w, h) {
-  const k = 2, n = w * h;
-  let c = gray, o = gray;
-  for (let i = 0; i < k; i++) c = rank3(c, w, h, true);
-  for (let i = 0; i < k; i++) c = rank3(c, w, h, false);        // closing: dark marks filled in
-  for (let i = 0; i < k; i++) o = rank3(o, w, h, false);
-  for (let i = 0; i < k; i++) o = rank3(o, w, h, true);         // opening: light marks removed
+  const n = w * h;
+  const c = rank5(rank5(gray, w, h, true), w, h, false);         // closing: dark marks filled in
+  const o = rank5(rank5(gray, w, h, false), w, h, true);         // opening: light marks removed
   const comps = [];
   const lab = new Uint8Array(n), stack = new Int32Array(n);
+  // running sums over the picture, so the plain-background test of each mark costs the same
+  // whatever its size: count of unmarked pixels, their brightness and brightness squared
+  const W1 = w + 1, iN = new Float64Array(W1 * (h + 1)), iS = new Float64Array(W1 * (h + 1)), iQ = new Float64Array(W1 * (h + 1));
+  for (let y = 0; y < h; y++) {
+    let rn = 0, rs = 0, rq = 0;
+    for (let x = 0; x < w; x++) {
+      const p = y * w + x, v = gray[p];
+      if (c[p] - v <= 12 && v - o[p] <= 12) { rn++; rs += v; rq += v * v; }
+      const q = (y + 1) * W1 + x + 1;
+      iN[q] = iN[q - W1] + rn; iS[q] = iS[q - W1] + rs; iQ[q] = iQ[q - W1] + rq;
+    }
+  }
+  const box = (I, x0, y0, x1, y1) => I[(y1 + 1) * W1 + x1 + 1] - I[y0 * W1 + x1 + 1] - I[(y1 + 1) * W1 + x0] + I[y0 * W1 + x0];
   for (const dark of [true, false]) {
     const m = new Uint8Array(n);
     for (let p = 0; p < n; p++) m[p] = dark ? (c[p] - gray[p] > 22 ? 1 : 0) : (gray[p] - o[p] > 22 ? 1 : 0);
@@ -372,17 +408,13 @@ function textAt(gray, w, h) {
       }
       const bw = x1 - x0 + 1, bh = y1 - y0 + 1, fill = cnt / (bw * bh);
       // letter- or word-sized, not a dot, not a long line, not a big blob
-      if (bh < 3 || bh > h * 0.1 || bw > w * 0.35 || cnt < 5) continue;
+      if (bh < 3 || bh > Math.min(w, h) * 0.2 || bw > w * 0.35 || cnt < 5) continue;
       const ar = bw / bh;
       if (ar < 0.12 || ar > 12 || fill < 0.12 || fill > 0.92) continue;
       // what's around the mark: letters sit on a plain background (paper, a screen), not on a texture
       const ex = Math.max(2, Math.round(bh * 0.8));
-      let sn = 0, s1 = 0, s2 = 0, mk = 0, tot = 0;
-      for (let y = Math.max(0, y0 - ex); y <= Math.min(h - 1, y1 + ex); y++) for (let x = Math.max(0, x0 - ex); x <= Math.min(w - 1, x1 + ex); x++) {
-        const p = y * w + x; tot++;
-        if (c[p] - gray[p] > 12 || gray[p] - o[p] > 12) { mk++; continue; }
-        const v = gray[p]; sn++; s1 += v; s2 += v * v;
-      }
+      const X0 = Math.max(0, x0 - ex), Y0 = Math.max(0, y0 - ex), X1 = Math.min(w - 1, x1 + ex), Y1 = Math.min(h - 1, y1 + ex);
+      const tot = (X1 - X0 + 1) * (Y1 - Y0 + 1), sn = box(iN, X0, Y0, X1, Y1), s1 = box(iS, X0, Y0, X1, Y1), s2 = box(iQ, X0, Y0, X1, Y1), mk = tot - sn;
       const bgStd = sn > 4 ? Math.sqrt(Math.max(0, s2 / sn - (s1 / sn) ** 2)) : 99, markFrac = mk / tot;
       if (PaperDetect.stats) PaperDetect.stats.push([+bgStd.toFixed(1), +markFrac.toFixed(2)]);
       if (bgStd > 10 || markFrac > 0.7) continue;    // textured (rug, wood, fabric) or crowded with specks
@@ -390,24 +422,31 @@ function textAt(gray, w, h) {
     }
   }
   // neighbours: similar height, same kind, close by along a roughly horizontal or vertical line
-  const G = 24, grid = new Map();
-  comps.forEach((cp, i) => { const key = ((cp.x / G) | 0) + ',' + ((cp.y / G) | 0); (grid.get(key) || grid.set(key, []).get(key)).push(i); });
+  const G = 16, GW = Math.ceil(w / G) + 1, GH = Math.ceil(h / G) + 1, grid = [[], []];
+  for (let k = 0; k < 2; k++) for (let c = 0; c < GW * GH; c++) grid[k].push([]);
+  comps.forEach((cp, i) => grid[cp.dark ? 1 : 0][((cp.y / G) | 0) * GW + ((cp.x / G) | 0)].push(i));
   const linked = new Uint8Array(comps.length), middle = [], mid = new Map();   // mid: i → {dir, nb: [j, k]}
-  comps.forEach((a, i) => {
-    const dirs = [];
-    const gx = (a.x / G) | 0, gy = (a.y / G) | 0, R = Math.ceil((a.w / 2 + a.h * 3) / G) + 1;
-    for (let yy = gy - R; yy <= gy + R; yy++) for (let xx = gx - R; xx <= gx + R; xx++) {
-      for (const j of grid.get(xx + ',' + yy) || []) {
+  const TAN30 = 0.5774;
+  // from the middle of the picture outwards; a page full of small print has thousands of marks,
+  // and a few hundred letters in rows are plenty of proof
+  const order = comps.map((cp, i) => [(cp.x - w / 2) ** 2 + (cp.y - h / 2) ** 2, i]).sort((p, q) => p[0] - q[0]);
+  for (const [, i] of order) {
+    if (middle.length >= 300) break;
+    const a = comps[i];
+    const dirs = [], cells = grid[a.dark ? 1 : 0];
+    // rows run sideways (within 30°), so only look a little up and down but further left and right
+    const reach = a.w / 2 + a.h * 4 + G, gx0 = Math.max(0, ((a.x - reach) / G) | 0), gx1 = Math.min(GW - 1, ((a.x + reach) / G) | 0);
+    const gy0 = Math.max(0, ((a.y - reach * 0.6) / G) | 0), gy1 = Math.min(GH - 1, ((a.y + reach * 0.6) / G) | 0);
+    for (let yy = gy0; yy <= gy1; yy++) for (let xx = gx0; xx <= gx1; xx++) {
+      for (const j of cells[yy * GW + xx]) {
         if (j === i) continue;
         const b = comps[j];
-        if (b.dark !== a.dark) continue;
-        const hr = Math.min(a.h, b.h) / Math.max(a.h, b.h);
+        const hr = a.h < b.h ? a.h / b.h : b.h / a.h;
         if (hr < 0.55) continue;
-        const dx = b.x - a.x, dy = b.y - a.y, d = Math.hypot(dx, dy), hm = Math.max(a.h, b.h);
+        const dx = b.x - a.x, dy = b.y - a.y;
+        if (Math.abs(dy) > TAN30 * Math.abs(dx)) continue;   // rows of letters run sideways
+        const d = Math.hypot(dx, dy), hm = a.h > b.h ? a.h : b.h;
         if (d > (a.w + b.w) / 2 + hm * 2.2 || d < 1) continue;
-        // along a line: mostly sideways (or mostly up/down if the text is turned)
-        const ang = Math.abs(Math.atan2(dy, dx) * 180 / Math.PI), off = Math.min(ang, 180 - ang);
-        if (off > 30) continue;                    // rows of letters run sideways
         dirs.push([dx / d, dy / d, j, d]);
       }
     }
@@ -421,7 +460,7 @@ function textAt(gray, w, h) {
         p = dirs.length; break;
       }
     }
-  });
+  }
   const boxes = comps.filter((_, i) => linked[i]).map(cp => [cp.x0, cp.y0, cp.w, cp.h]);
   let sx = 0, sy = 0;
   for (const i of middle) { sx += comps[i].x; sy += comps[i].y; }
@@ -434,21 +473,33 @@ function textAt(gray, w, h) {
     if (o && Math.abs(o.dir[0] * m.dir[0] + o.dir[1] * m.dir[1]) > 0.94) { rows++; break; }
   }
   const found = rows >= 4;                  // a short word or more
-  return { found, boxes, rows, at: middle.length ? [sx / middle.length, sy / middle.length] : null, count: middle.length };
+  const hs = middle.map(i => comps[i].h).sort((a, b) => a - b), lh = hs.length ? hs[hs.length >> 1] : 0;
+  return { found, boxes, rows, lh, at: middle.length ? [sx / middle.length, sy / middle.length] : null, count: middle.length };
 }
 
-/* letters of any size: look at full detail (small print) and at half size (big letters, signs) */
-function findText(gray, w, h) {
-  const a = textAt(gray, w, h);
+/* letters of any size: look at full detail (small print), at half size (big letters, signs) and at a
+   quarter (very big or soft letters, when the phone is held close to the page) */
+function half(g, w, h) {
   const w2 = w >> 1, h2 = h >> 1, g2 = new Uint8Array(w2 * h2);
   for (let y = 0; y < h2; y++) for (let x = 0; x < w2; x++) {
     const p = 2 * y * w + 2 * x;
-    g2[y * w2 + x] = (gray[p] + gray[p + 1] + gray[p + w] + gray[p + w + 1]) >> 2;
+    g2[y * w2 + x] = (g[p] + g[p + 1] + g[p + w] + g[p + w + 1]) >> 2;
   }
-  const b = textAt(g2, w2, h2);
-  const best = b.rows > a.rows ? { ...b, at: b.at && [b.at[0] * 2, b.at[1] * 2] } : a;
-  return { found: a.found || b.found, rows: Math.max(a.rows, b.rows), at: best.at, count: a.count + b.count,
-    boxes: a.boxes.concat(b.boxes.map(([x, y, bw, bh]) => [x * 2, y * 2, bw * 2, bh * 2])) };
+  return g2;
+}
+function findText(gray, w, h) {
+  const res = [];
+  let g = gray, gw = w, gh = h;
+  for (let s = 1; s <= 4; s *= 2) {
+    if (s > 1) { g = half(g, gw, gh); gw >>= 1; gh >>= 1; }
+    const r = textAt(g, gw, gh);
+    if (s === 4) r.found = r.rows >= 6;          // so coarse, chance patterns need more proof
+    res.push({ ...r, s, at: r.at && [r.at[0] * s, r.at[1] * s], lh: r.lh * s,
+      boxes: r.boxes.map(([x, y, bw, bh]) => [x * s, y * s, bw * s, bh * s]) });
+  }
+  const pool = res.some(r => r.found) ? res.filter(r => r.found) : res, best = pool.reduce((a, b) => (b.rows > a.rows ? b : a));
+  return { found: res.some(r => r.found), rows: best.rows, at: best.at, lh: best.lh, scale: best.s,
+    count: res.reduce((n, r) => n + r.count, 0), boxes: [].concat(...res.map(r => r.boxes)) };
 }
 
 return { findPaper, findText, toGray, polyArea, clean, debug: null, stats: null };

@@ -6,8 +6,8 @@ const $ = id => document.getElementById(id);
 const video = $('video'), overlay = $('overlay'), octx = overlay.getContext('2d');
 
 /* ---------- settings ---------- */
-const APP_VERSION = 9;
-const DEF = { flatten: true, original: false, sound: true, sharp: 5, hold: 4, bw: false, auto: true, zoom: null, mode: 'page', v: APP_VERSION };
+const APP_VERSION = 10;
+const DEF = { flatten: true, original: false, sound: true, sharp: 5, hold: 4, cool: 3, bw: false, auto: true, zoom: null, mode: 'page', v: APP_VERSION };
 let opt = { ...DEF };
 try { opt = { ...DEF, ...JSON.parse(localStorage.getItem('ps-opt') || '{}') }; } catch {}
 // version 5 made capture faster: shorten a hold time saved by an older version
@@ -237,13 +237,34 @@ pcv.width = pcv.height = PATCH;
 
 const { findPaper, toGray, polyArea } = PaperDetect;   // detect.js
 
-/* Sharpness: variance of the Laplacian on a full-resolution patch in the middle of the page. */
-function sharpness(cx, cy) {
+/* Sharpness: variance of the Laplacian on a full-resolution patch where the writing is.
+   Big letters (phone held close to the page) are judged at a smaller size, where they look like
+   normal print: a slightly soft edge on a huge letter still reads perfectly, and the plain paper
+   inside and between big letters would otherwise make even a crisp picture look blurry.
+   lh: letter height in the 320 px wide analysis picture (0 = unknown). */
+const pcv2 = document.createElement('canvas'), pctx2 = pcv2.getContext('2d', { willReadFrequently: true });
+pcv2.width = pcv2.height = PATCH * 2;
+function sharpness(cx, cy, lh = 0) {
   const vw = video.videoWidth, vh = video.videoHeight;
-  const sx = Math.max(0, Math.min(vw - PATCH, Math.round(cx - PATCH / 2)));
-  const sy = Math.max(0, Math.min(vh - PATCH, Math.round(cy - PATCH / 2)));
-  pctx.drawImage(video, sx, sy, PATCH, PATCH, 0, 0, PATCH, PATCH);
-  const d = pctx.getImageData(0, 0, PATCH, PATCH).data, g = toGray(d, PATCH * PATCH);
+  const f = Math.max(1, Math.min(lh / 7, Math.min(vw, vh) / PATCH)), R = Math.round(PATCH * f);
+  const sx = Math.max(0, Math.min(vw - R, Math.round(cx - R / 2)));
+  const sy = Math.max(0, Math.min(vh - R, Math.round(cy - R / 2)));
+  let g;
+  if (f < 1.1) {
+    pctx.drawImage(video, sx, sy, PATCH, PATCH, 0, 0, PATCH, PATCH);
+    g = toGray(pctx.getImageData(0, 0, PATCH, PATCH).data, PATCH * PATCH);
+  } else {
+    // shrink smoothly (to twice the size, then average 2×2), so camera noise is averaged away too
+    const P2 = PATCH * 2;
+    pctx2.imageSmoothingEnabled = true; pctx2.imageSmoothingQuality = 'high';
+    pctx2.drawImage(video, sx, sy, R, R, 0, 0, P2, P2);
+    const g2 = toGray(pctx2.getImageData(0, 0, P2, P2).data, P2 * P2);
+    g = new Uint8Array(PATCH * PATCH);
+    for (let y = 0; y < PATCH; y++) for (let x = 0; x < PATCH; x++) {
+      const p = 2 * y * P2 + 2 * x;
+      g[y * PATCH + x] = (g2[p] + g2[p + 1] + g2[p + P2] + g2[p + P2 + 1] + 2) >> 2;
+    }
+  }
   let s = 0, s2 = 0, mean = 0, c = 0;
   for (let i = 0; i < g.length; i++) mean += g[i];
   mean /= g.length;
@@ -258,15 +279,20 @@ function sharpness(cx, cy) {
 /* ---------- tracking state ---------- */
 let lastReason = null, smooth = null, prev = null, stableFrames = 0, peak = 0, armed = true, lostFrames = 0, capturedQuad = null, busy = false, lastT = 0, stableSince = 0;
 function resetTrack() { lastReason = null; smooth = prev = null; stableFrames = 0; peak = 0; lostFrames = 0; stableSince = 0; }
+/* a pause after each photo, so it never takes a burst of pictures */
+let coolUntil = 0;
+const coolLeft = now => Math.max(0, coolUntil - now);
+function coolStatus(now) { setStatus('Saved ✓  Next photo in ' + Math.ceil(coolLeft(now) / 1000) + ' s', 'ok'); }
 
 function sharpNeed() { return 8 * 1.45 ** (opt.sharp - 1); }   // slider 1..10 → about 8..230
 
+const STEP = 40;                         // ms between looks at the camera picture
 let gen = 0;
 function loop(g = ++gen) {
   if (!running || g !== gen) return;
   requestAnimationFrame(() => loop(g));
   const now = performance.now();
-  if (now - lastT < 66 || busy || !video.videoWidth) return;   // ~15 analyses per second
+  if (now - lastT < STEP || busy || !video.videoWidth) return;   // up to 25 analyses per second
   lastT = now;
   analyse(now);
 }
@@ -303,7 +329,7 @@ function analyse(now) {
     // after a "what's visible" photo, a clean view of the whole page replaces it
     if (!same) lastPartialId = null;      // a different page: keep the earlier photo
     if (!same || (lastPartialId && !partial)) { armed = true; capturedQuad = null; resetTrack(); }
-    else { drawOverlay(smooth, 'done'); setMeter(1); return setStatus('Saved ✓  Show the next page', 'ok'); }
+    else { drawOverlay(smooth, 'done'); setMeter(1); return coolLeft(now) ? coolStatus(now) : setStatus('Saved ✓  Show the next page', 'ok'); }
   }
 
   const still = move < 0.025;
@@ -318,13 +344,14 @@ function analyse(now) {
   const need = sharpNeed(), hold = opt.hold;
   const sharpOK = sh >= need && sh >= peak * 0.8;
   // after a moment held still, accept the sharpest the camera manages, if near the target
-  const lateOK = now - stableSince > 1200 && sh >= need * 0.6 && sh >= peak * 0.9;
+  const lateOK = now - stableSince > 800 && sh >= need * 0.6 && sh >= peak * 0.9;
   const prog = Math.min(1, stableFrames / hold) * 0.6 + Math.min(1, sh / need) * 0.4;
   setMeter(prog);
   const mode = partial ? 'part' : 'seen';
   const hint = partial ? (r.why === 'edge' ? 'Page cut off: taking what\'s visible' : 'Page covered: taking what\'s visible') : 'Hold still…';
   if (stableFrames < hold) { drawOverlay(smooth, mode); return setStatus(hint, partial ? 'warn' : ''); }
   if (!(sharpOK || lateOK)) { drawOverlay(smooth, mode); return setStatus('Focusing…', 'warn'); }
+  if (opt.auto && coolLeft(now)) { drawOverlay(smooth, mode); return coolStatus(now); }
   drawOverlay(smooth, 'go');
   if (opt.auto) capture(q.map(p => [p[0] * sc, p[1] * sc]), partial);
   else setStatus('Ready: tap the button', 'ok');
@@ -350,7 +377,7 @@ function analyseLetters(now) {
   if (!armed) {
     // after a photo, wait for something new: the picture changed a lot, or the letters went away
     if (diff(sn, snapShot) > 14 || noTextFrames > 6) { armed = true; snapShot = null; resetTrack(); }
-    else { drawCells(r); setMeter(1); return setStatus('Saved ✓  Show the next text', 'ok'); }
+    else { drawCells(r); setMeter(1); return coolLeft(now) ? coolStatus(now) : setStatus('Saved ✓  Show the next text', 'ok'); }
   }
   if (!r.found) {
     stableFrames = 0; peak = 0;
@@ -361,15 +388,20 @@ function analyseLetters(now) {
   const still = mv < 6;
   stableFrames = still ? stableFrames + 1 : 0;
   if (stableFrames === 1) stableSince = now;
-  const sc = F.fw / TW, sh = still ? sharpness(F.fx + r.at[0] * sc, F.fy + r.at[1] * sc) : 0;
+  const sc = F.fw / TW, sh = still ? sharpness(F.fx + r.at[0] * sc, F.fy + r.at[1] * sc, r.lh) : 0;
   peak = Math.max(peak, sh);
   const need = sharpNeed() * 0.8;
   const sharpOK = sh >= need;
-  const lateOK = now - stableSince > 500 && sh >= need * 0.7;
+  const lateOK = now - stableSince > 350 && sh >= need * 0.7;
   setMeter(Math.min(1, sh / need));
   drawCells(r);
   if (!still || textFrames < 2) return setStatus('Letters found: hold still…');   // seen twice in a row, not by chance
-  if (!(sharpOK || lateOK)) return setStatus('Focusing on the letters…', 'warn');
+  if (!(sharpOK || lateOK)) {
+    // the camera can't focus closer than about 10–15 cm
+    if (now - stableSince > 1500) return setStatus('Too close? Move back a little', 'warn');
+    return setStatus('Focusing on the letters…', 'warn');
+  }
+  if (opt.auto && coolLeft(now)) return coolStatus(now);
   if (opt.auto) { snapShot = sn; capture(null, false, true); }
   else setStatus('Ready: tap the button', 'ok');
 }
@@ -424,6 +456,7 @@ async function capture(roughQuad, partial = false, whole = false, manual = false
     if (!PaperDetect.findText(toGray(x2.getImageData(0, 0, TW, th).data, TW * th), TW, th).found) { busy = false; textFrames = 0; return; }
   }
   click(); flash();
+  coolUntil = performance.now() + (opt.cool || 0) * 1000;
   setStatus('Saving…', 'ok');
   try {
     let quad = roughQuad;
@@ -644,10 +677,11 @@ const bind = (id, key, isNum) => {
 };
 function paintLabels() {
   $('sharpVal').textContent = opt.sharp <= 3 ? 'relaxed' : opt.sharp <= 7 ? 'normal' : 'very sharp';
-  $('holdVal').textContent = (opt.hold / 15).toFixed(1) + ' s';
+  $('holdVal').textContent = (opt.hold * STEP / 1000).toFixed(1) + ' s';
+  $('coolVal').textContent = opt.cool ? opt.cool + ' s' : 'none';
 }
 bind('optFlatten', 'flatten'); bind('optOriginal', 'original'); bind('optSound', 'sound'); bind('optBW', 'bw');
-bind('optSharp', 'sharp', true); bind('optHold', 'hold', true);
+bind('optSharp', 'sharp', true); bind('optHold', 'hold', true); bind('optCool', 'cool', true);
 paintLabels(); paintAuto(); paintModes(); refreshBar();
 // camera was allowed before: open it straight away instead of showing the start button
 if (opt.granted) { $('start').hidden = true; startCamera(); }

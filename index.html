@@ -13,7 +13,7 @@
 <link rel="manifest" href="manifest.webmanifest">
 <link rel="apple-touch-icon" href="icon-180.png">
 <link rel="icon" href="icon-192.png">
-<link rel="stylesheet" href="style.css?v=9">
+<link rel="stylesheet" href="style.css?v=10">
 </head>
 <body>
 <main id="cam">
@@ -82,6 +82,7 @@
   <label class="set"><span>Shutter sound</span><input type="checkbox" id="optSound" checked></label>
   <label class="set col"><span>Sharpness needed: <b id="sharpVal"></b></span><input type="range" id="optSharp" min="1" max="10" step="1" value="5"></label>
   <label class="set col"><span>Hold still for: <b id="holdVal"></b></span><input type="range" id="optHold" min="2" max="20" step="1" value="8"></label>
+  <label class="set col"><span>Pause between photos: <b id="coolVal"></b></span><input type="range" id="optCool" min="0" max="10" step="1" value="3"></label>
   <label class="set"><span>Black-and-white document look</span><input type="checkbox" id="optBW"></label>
   <p class="hint">Photos are kept only on this phone, inside this app. Nothing is uploaded.</p>
   <p class="hint" id="verLine"></p>
@@ -89,7 +90,7 @@
 
 <div id="toast" role="alert" hidden></div>
 
-<script src="detect.js?v=9"></script>
-<script src="app.js?v=9"></script>
+<script src="detect.js?v=10"></script>
+<script src="app.js?v=10"></script>
 </body>
 </html>

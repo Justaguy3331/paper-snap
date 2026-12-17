@@ -10,4 +10,6 @@ Zoom buttons (0.5 / 1 / 2, plus pinch) appear above the shutter. 0.5 and 0.6 use
 
 Page detection lives in `detect.js`: it tries several brightness cut-offs (so uneven light doesn't split the page), keeps the most sheet-like bright area, fits four straight sides, then snaps each side onto the strongest nearby page border. Corners hidden under objects are rebuilt where the sides meet. Pinch with two fingers to zoom; below 1× it switches to the ultra-wide camera when you let go.
 
-Two modes under the zoom buttons: **Page** finds the sheet, straightens and crops it. **Letters** looks for sharp text anywhere in the picture and then saves the whole picture, uncropped.
+Two modes under the zoom buttons: **Page** finds the sheet, straightens and crops it. **Letters** looks for sharp text anywhere in the picture and then saves the whole picture, uncropped. Big letters (phone held close to the page) are judged by how readable they are, so close-ups are taken right away.
+
+After each photo the app waits a moment (3 s by default, Settings → Pause between photos) so it never takes a burst of pictures.
