@@ -2,7 +2,7 @@
 *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
 html,body{margin:0;height:100%;background:#000;color:var(--ink);font:16px/1.45 -apple-system,BlinkMacSystemFont,"SF Pro Text",system-ui,sans-serif;overflow:hidden;overscroll-behavior:none}
 button{font:inherit;color:inherit;border:0;background:none;cursor:pointer}
-#cam{position:fixed;inset:0;overflow:hidden}
+#cam{position:fixed;inset:0;overflow:hidden;touch-action:none}
 #video,#overlay{position:absolute;inset:0;width:100%;height:100%;object-fit:contain}
 #video{transform-origin:50% 50%}
 #overlay{pointer-events:none}
@@ -58,6 +58,6 @@ section{position:fixed;inset:0;background:var(--sheet);overflow-y:auto;padding:0
 .set.col{flex-direction:column;align-items:stretch}
 .set input[type=checkbox]{width:24px;height:24px;accent-color:var(--accent)}
 .set input[type=range]{width:100%;accent-color:var(--accent)}
-#toast{position:fixed;left:50%;bottom:calc(env(safe-area-inset-bottom) + 120px);transform:translateX(-50%);padding:10px 16px;border-radius:12px;background:#000d;font-weight:600;z-index:9;max-width:90vw;text-align:center}
+#toast{position:fixed;left:50%;top:calc(env(safe-area-inset-top) + 80px);transform:translateX(-50%);padding:10px 16px;border-radius:12px;background:#000d;font-weight:600;z-index:9;max-width:90vw;text-align:center}
 [hidden]{display:none!important}
 @media (prefers-reduced-motion:reduce){*{transition:none!important}}

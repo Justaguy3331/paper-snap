@@ -6,7 +6,7 @@ const $ = id => document.getElementById(id);
 const video = $('video'), overlay = $('overlay'), octx = overlay.getContext('2d');
 
 /* ---------- settings ---------- */
-const DEF = { flatten: true, original: false, sound: true, sharp: 5, hold: 8, bw: false, auto: true, lens: '1×' };
+const DEF = { flatten: true, original: false, sound: true, sharp: 5, hold: 8, bw: false, auto: true, zoom: null };
 let opt = { ...DEF };
 try { opt = { ...DEF, ...JSON.parse(localStorage.getItem('ps-opt') || '{}') }; } catch {}
 const saveOpt = () => { try { localStorage.setItem('ps-opt', JSON.stringify(opt)); } catch {} };
@@ -58,60 +58,108 @@ function click() {
 }
 function flash() { const f = $('flash'); f.classList.add('on'); requestAnimationFrame(() => requestAnimationFrame(() => f.classList.remove('on'))); }
 
-/* ---------- camera and lenses ---------- */
+/* ---------- camera and zoom ---------- */
 let stream = null, running = false, starting = false;
-let lenses = null;                       // [{name, dev, rel}] built once labels are known
+let cams = null;                         // {uw, wide}: device ids of the ultra-wide (0.5×) and main (1×) cameras
 let dz = 1;                              // digital zoom used when the camera has no zoom control
 const isFront = l => /front|vorder|facetime|avant|frontal|anteriore/i.test(l);
 const isVirtual = l => /dual|triple|tripl/i.test(l);
+// older versions saved a lens name instead of a zoom number
+if (opt.zoom == null) opt.zoom = { '0.5': 0.5, '0.6': 0.6, '1×': 1, '2': 2 }[opt.lens] || 1;
+const MAXZ = 6;
 
-async function buildLenses() {
-  let cams = [];
-  try { cams = (await navigator.mediaDevices.enumerateDevices()).filter(d => d.kind === 'videoinput' && d.label); } catch {}
-  const back = cams.filter(d => !isFront(d.label));
-  // iPhone 16 has "Back Camera", "Back Ultra Wide Camera" and "Back Dual Wide Camera" (names are translated)
+async function findCams() {
+  let list = [];
+  try { list = (await navigator.mediaDevices.enumerateDevices()).filter(d => d.kind === 'videoinput' && d.label); } catch {}
+  const back = list.filter(d => !isFront(d.label));
+  // iPhone 16 lists "Back Camera", "Back Ultra Wide Camera" and "Back Dual Wide Camera" (names are translated)
   const uw = back.find(d => /ultra/i.test(d.label) && !isVirtual(d.label)) || back.find(d => isVirtual(d.label));
   const wide = back.find(d => !/ultra|tele/i.test(d.label) && !isVirtual(d.label));
-  const L = [];
-  if (uw) L.push({ name: '0.5', dev: uw.deviceId, rel: 1 }, { name: '0.6', dev: uw.deviceId, rel: 1.2 });
-  L.push({ name: '1×', dev: wide?.deviceId || null, rel: 1 }, { name: '2', dev: wide?.deviceId || null, rel: 2 });
-  lenses = L;
-  renderLenses();
+  cams = { uw: uw?.deviceId || null, wide: wide?.deviceId || null };
 }
-const REL = { '0.5': 1, '0.6': 1.2, '1×': 1, '2': 2 };
-function currentLens() {
-  // before the camera list is known, reuse the camera remembered from last time (saves a second permission prompt)
-  if (!lenses) return { name: opt.lens, dev: opt.lensDev || null, rel: REL[opt.lens] || 1 };
-  return lenses.find(l => l.name === opt.lens) || lenses.find(l => l.name === '1×');
-}
-function renderLenses() {
+const minZoom = () => cams?.uw ? 0.5 : 1;
+const devFor = z => cams ? (z < 1 && cams.uw ? cams.uw : cams.wide) : (opt.lensDev || null);
+const curDev = () => stream?.getVideoTracks()[0]?.getSettings().deviceId || null;
+const onUltraWide = () => !!cams?.uw && curDev() === cams.uw;
+
+/* zoom presets like the iPhone camera; the active one shows the exact zoom */
+const fmtZ = z => z < 1 ? (Math.round(z * 10) / 10).toString() : (Math.round(z * 10) / 10) + '×';
+function renderZoom() {
   const box = $('lenses'); box.textContent = '';
-  for (const l of lenses || []) {
+  const presets = (cams?.uw ? [0.5] : []).concat([1, 2]);
+  const z = opt.zoom, active = presets.filter(p => p <= z + 0.001).pop() ?? presets[0];
+  for (const p of presets) {
     const b = document.createElement('button');
-    b.textContent = l.name; b.className = l.name === currentLens().name ? 'on' : '';
-    b.setAttribute('aria-label', 'Zoom ' + l.name.replace('×', '') + 'x');
-    b.onclick = () => { if (opt.lens === l.name) return; opt.lens = l.name; opt.lensDev = l.dev; saveOpt(); renderLenses(); switchLens(); };
+    b.textContent = p === active ? fmtZ(z) : (p < 1 ? '0.5' : p + '');
+    b.className = p === active ? 'on' : '';
+    b.setAttribute('aria-label', 'Zoom ' + p + 'x');
+    b.onclick = () => setZoom(p, true);
     box.append(b);
   }
 }
-async function switchLens() {
-  const tr = stream?.getVideoTracks()[0], lens = currentLens();
-  // same camera, other zoom: no need to reopen the camera (and no new permission prompt)
-  if (tr && tr.readyState === 'live' && (!lens.dev || lens.dev === tr.getSettings().deviceId)) { await applyZoom(tr, lens); resetTrack(); return; }
-  stopCamera(); await startCamera();
+
+/* set the zoom; while pinching (final=false) the camera is never switched, only on release */
+let zoomBusy = false, zoomWant = null;
+async function setZoom(z, final) {
+  z = Math.max(minZoom(), Math.min(MAXZ, z));
+  opt.zoom = z; renderZoom();
+  const want = devFor(z);
+  if (final) saveOpt();
+  if (want && want !== curDev()) {
+    if (!final) { applyZoomSoon(); return; }        // keep the current camera until the fingers let go
+    opt.lensDev = want; saveOpt();
+    stopCamera(); await startCamera();
+    return;
+  }
+  applyZoomSoon();
 }
-async function applyZoom(tr, lens) {
-  // use the camera's own zoom if it has one, otherwise crop the picture
+function applyZoomSoon() {
+  zoomWant = opt.zoom;
+  if (zoomBusy) return;
+  zoomBusy = true;
+  requestAnimationFrame(async () => {
+    const tr = stream?.getVideoTracks()[0];
+    const z = zoomWant;
+    if (tr && tr.readyState === 'live') { await applyZoom(tr, z); resetTrack(); }
+    zoomBusy = false;
+    if (zoomWant !== z) applyZoomSoon();
+  });
+}
+async function applyZoom(tr, z) {
+  // on the ultra-wide camera its own 1.0 is 0.5×; the main camera can't go below 1×
+  const rel = Math.max(1, z / (onUltraWide() ? 0.5 : 1));
   dz = 1;
   const caps = tr.getCapabilities?.() || {};
   try {
     if (caps.zoom && caps.zoom.max > caps.zoom.min) {
-      const z = Math.min(caps.zoom.max, caps.zoom.min * lens.rel);
-      await tr.applyConstraints({ advanced: [{ zoom: z }] });
-      dz = lens.rel * caps.zoom.min / z;   // any part the camera could not do
-    } else dz = lens.rel;
-  } catch { dz = lens.rel; }
+      // the camera's own zoom where it can; the rest by cropping the picture
+      const target = Math.min(caps.zoom.max, caps.zoom.min * rel);
+      await tr.applyConstraints({ advanced: [{ zoom: target }] });
+      dz = rel * caps.zoom.min / target;
+    } else dz = rel;
+  } catch { dz = rel; }
   video.style.transform = dz > 1.001 ? `scale(${dz})` : '';
+}
+
+/* two-finger pinch on the camera picture */
+{
+  let pinch = null;
+  const dist = t => Math.hypot(t[0].clientX - t[1].clientX, t[0].clientY - t[1].clientY);
+  const cam = $('cam');
+  cam.addEventListener('touchstart', e => {
+    if (e.touches.length === 2) { pinch = { d0: dist(e.touches), z0: opt.zoom }; e.preventDefault(); }
+  }, { passive: false });
+  cam.addEventListener('touchmove', e => {
+    if (!pinch || e.touches.length < 2) return;
+    e.preventDefault();
+    setZoom(pinch.z0 * dist(e.touches) / pinch.d0, false);
+    toast(fmtZ(opt.zoom).replace(/×?$/, '×'), 700);
+  }, { passive: false });
+  const end = e => { if (pinch && e.touches.length < 2) { pinch = null; setZoom(opt.zoom, true); } };
+  cam.addEventListener('touchend', end);
+  cam.addEventListener('touchcancel', end);
+  // stop Safari from zooming the whole page instead
+  for (const ev of ['gesturestart', 'gesturechange']) document.addEventListener(ev, e => e.preventDefault(), { passive: false });
 }
 
 async function startCamera() {
@@ -125,15 +173,15 @@ async function openCamera() {
     $('startErr').textContent = 'This browser cannot open the camera. Open this page in Safari over https.';
     return;
   }
-  const lens = currentLens();
+  const dev = devFor(opt.zoom);
   const base = { width: { ideal: 3840 }, height: { ideal: 2160 } };
   try {
     stream = await navigator.mediaDevices.getUserMedia({
       audio: false,
-      video: lens.dev ? { ...base, deviceId: { exact: lens.dev } } : { ...base, facingMode: { ideal: 'environment' } }
+      video: dev ? { ...base, deviceId: { exact: dev } } : { ...base, facingMode: { ideal: 'environment' } }
     });
   } catch (e) {
-    if (lens.dev && e.name !== 'NotAllowedError') { opt.lens = '1×'; opt.lensDev = null; saveOpt(); lenses = null; return openCamera(); }
+    if (dev && e.name !== 'NotAllowedError') { opt.lensDev = null; cams = null; opt.zoom = 1; saveOpt(); return openCamera(); }
     opt.granted = false; saveOpt();
     $('startErr').textContent = e.name === 'NotAllowedError'
       ? 'Camera access was blocked. In Settings → Safari → Camera, choose Allow, then try again.'
@@ -141,15 +189,17 @@ async function openCamera() {
     $('start').hidden = false;
     return;
   }
-  opt.granted = true; saveOpt();
+  opt.granted = true;
   const tr = stream.getVideoTracks()[0];
-  if (!lenses) {
-    await buildLenses();
-    const want = currentLens();
-    if (want.dev !== opt.lensDev) { opt.lensDev = want.dev; saveOpt(); }
-    if (want.dev && want.dev !== tr.getSettings().deviceId) { stopCamera(); return openCamera(); }
+  if (!cams) {
+    await findCams();
+    opt.zoom = Math.max(minZoom(), opt.zoom);
+    const want = devFor(opt.zoom);
+    if (want && want !== tr.getSettings().deviceId) { opt.lensDev = want; saveOpt(); stopCamera(); return openCamera(); }
   }
-  await applyZoom(tr, currentLens());
+  opt.lensDev = tr.getSettings().deviceId || opt.lensDev; saveOpt();
+  renderZoom();
+  await applyZoom(tr, opt.zoom);
   try { if (tr.getCapabilities?.().focusMode?.includes('continuous')) await tr.applyConstraints({ advanced: [{ focusMode: 'continuous' }] }); } catch {}
   video.srcObject = stream;
   await video.play().catch(() => {});
@@ -182,175 +232,7 @@ const pcv = document.createElement('canvas'), pctx = pcv.getContext('2d', { will
 const PATCH = 360;                      // native-resolution patch for sharpness
 pcv.width = pcv.height = PATCH;
 
-function toGray(data, n) {
-  const g = new Uint8Array(n);
-  for (let i = 0, j = 0; i < n; i++, j += 4) g[i] = (data[j] * 77 + data[j + 1] * 150 + data[j + 2] * 29) >> 8;
-  return g;
-}
-function boxBlur(g, w, h) {
-  const o = g.slice();                  // border pixels keep their own value
-  for (let y = 1; y < h - 1; y++) for (let x = 1; x < w - 1; x++) {
-    const i = y * w + x;
-    o[i] = (g[i - w - 1] + g[i - w] + g[i - w + 1] + g[i - 1] + g[i] + g[i + 1] + g[i + w - 1] + g[i + w] + g[i + w + 1]) / 9;
-  }
-  return o;
-}
-function otsu(g) {
-  const hist = new Uint32Array(256); for (const v of g) hist[v]++;
-  let sum = 0; for (let i = 0; i < 256; i++) sum += i * hist[i];
-  let sB = 0, wB = 0, best = 0, th = 128; const n = g.length;
-  for (let t = 0; t < 256; t++) {
-    wB += hist[t]; if (!wB) continue; const wF = n - wB; if (!wF) break;
-    sB += t * hist[t];
-    const mB = sB / wB, mF = (sum - sB) / wF, v = wB * wF * (mB - mF) ** 2;
-    if (v > best) { best = v; th = t; }
-  }
-  return th;
-}
-const cross = (o, a, b) => (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0]);
-function hull(pts) {
-  pts.sort((a, b) => a[0] - b[0] || a[1] - b[1]);
-  const lo = [], up = [];
-  for (const p of pts) { while (lo.length > 1 && cross(lo[lo.length - 2], lo[lo.length - 1], p) <= 0) lo.pop(); lo.push(p); }
-  for (let i = pts.length - 1; i >= 0; i--) { const p = pts[i]; while (up.length > 1 && cross(up[up.length - 2], up[up.length - 1], p) <= 0) up.pop(); up.push(p); }
-  up.pop(); lo.pop(); return lo.concat(up);
-}
-const polyArea = p => { let a = 0; for (let i = 0; i < p.length; i++) { const q = p[(i + 1) % p.length]; a += p[i][0] * q[1] - q[0] * p[i][1]; } return Math.abs(a) / 2; };
-
-/* best 4-point quad on the hull (local search from the extreme points) */
-function quadFromHull(h) {
-  const n = h.length; if (n < 4) return null;
-  const idx = [0, 0, 0, 0];
-  const f = [p => -(p[0] + p[1]), p => p[0] - p[1], p => p[0] + p[1], p => p[1] - p[0]]; // TL, TR, BR, BL
-  for (let k = 0; k < 4; k++) { let b = -Infinity; for (let i = 0; i < n; i++) { const v = f[k](h[i]); if (v > b) { b = v; idx[k] = i; } } }
-  let area = polyArea(idx.map(i => h[i])), improved = true, guard = 0;
-  while (improved && guard++ < 20) {
-    improved = false;
-    for (let k = 0; k < 4; k++) for (let i = 0; i < n; i++) {
-      const t = idx.slice(); t[k] = i;
-      if (new Set(t).size < 4) continue;
-      const a = polyArea(t.map(j => h[j]));
-      if (a > area + 1e-6) { area = a; idx[k] = i; improved = true; }
-    }
-  }
-  return orderCorners(idx.map(i => h[i].slice()));
-}
-function orderCorners(q) {
-  const cx = q.reduce((s, p) => s + p[0], 0) / 4, cy = q.reduce((s, p) => s + p[1], 0) / 4;
-  q.sort((a, b) => Math.atan2(a[1] - cy, a[0] - cx) - Math.atan2(b[1] - cy, b[0] - cx));
-  // start at top-left (smallest x+y)
-  let s = 0; for (let i = 1; i < 4; i++) if (q[i][0] + q[i][1] < q[s][0] + q[s][1]) s = i;
-  return [q[s], q[(s + 1) % 4], q[(s + 2) % 4], q[(s + 3) % 4]];
-}
-function minAngle(q) {
-  let m = 180;
-  for (let i = 0; i < 4; i++) {
-    const a = q[(i + 3) % 4], b = q[i], c = q[(i + 1) % 4];
-    const v1 = [a[0] - b[0], a[1] - b[1]], v2 = [c[0] - b[0], c[1] - b[1]];
-    const cos = (v1[0] * v2[0] + v1[1] * v2[1]) / (Math.hypot(...v1) * Math.hypot(...v2) || 1);
-    m = Math.min(m, Math.acos(Math.max(-1, Math.min(1, cos))) * 180 / Math.PI);
-  }
-  return m;
-}
-
-/* Find the paper in a grayscale image.
-   Returns {quad, area, reason}: reason "ok" is a whole, clean sheet; "partial" means part of it is
-   covered or outside the picture, and quad is then the best outline of what is visible. */
-function findPaper(gray, w, h, rgba) {
-  const g = boxBlur(gray, w, h), n = w * h;
-  let th = otsu(g);
-  // the paper must be clearly brighter than the background
-  let sHi = 0, cHi = 0, sLo = 0, cLo = 0;
-  for (let i = 0; i < n; i++) { if (g[i] > th) { sHi += g[i]; cHi++; } else { sLo += g[i]; cLo++; } }
-  if (!cHi || !cLo) return { reason: 'none' };
-  const mHi = sHi / cHi, mLo = sLo / cLo;
-  if (mHi - mLo < 28 || mHi < 90) return { reason: 'contrast' };
-  let R = region(g, w, h, th);
-  // a hand can merge with the paper. If the region holds two brightness levels and the darker one is
-  // skin-coloured (not a grey shadow on the paper), keep only the brighter one (the paper)
-  if (rgba) {
-    const vals = new Uint8Array(R.best); let k = 0;
-    for (let i = 0; i < n; i++) if (R.lab[i] === R.bestLab) vals[k++] = g[i];
-    const t2 = otsu(vals); let a = 0, ca = 0, b2 = 0, cb = 0, za = 0, zb = 0;
-    for (let i = 0; i < n; i++) {
-      if (R.lab[i] !== R.bestLab) continue;
-      const j = i * 4, mx = Math.max(rgba[j], rgba[j + 1], rgba[j + 2]), mn = Math.min(rgba[j], rgba[j + 1], rgba[j + 2]), z = (mx - mn) / (mx || 1);
-      if (g[i] > t2) { a += g[i]; ca++; za += z; } else { b2 += g[i]; cb++; zb += z; }
-    }
-    const skin = cb && zb / cb > 0.18 && zb / cb - za / (ca || 1) > 0.08;
-    if (skin && ca > n * 0.08 && cb > R.best * 0.08 && a / ca - b2 / (cb || 1) > 30) { th = t2; R = region(g, w, h, th); }
-  }
-  const { lab, bestLab, best, touch } = R;
-  if (best < n * 0.08) return { reason: 'small' };
-  const sides = [1, 2, 4, 8].filter(b => touch & b).length;
-  if (sides >= 3 && best > n * 0.8 && cLo < n * 0.04) return { reason: 'close' };
-  // boundary pixels of that region
-  const pts = [];
-  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
-    const p = y * w + x; if (lab[p] !== bestLab) continue;
-    if (x === 0 || y === 0 || x === w - 1 || y === h - 1 || lab[p - 1] !== bestLab || lab[p + 1] !== bestLab || lab[p - w] !== bestLab || lab[p + w] !== bestLab) pts.push([x + 0.5, y + 0.5]);
-  }
-  const hl = hull(pts); if (hl.length < 4) return { reason: 'none' };
-  const ha = polyArea(hl);
-  if (ha < n * 0.1) return { reason: 'small' };
-  if (best / ha < 0.7) return { reason: 'shape' };                     // not one solid sheet
-  const quad = quadFromHull(hl); if (!quad) return { reason: 'none' };
-  const qa = polyArea(quad);
-  const clean = ha / qa < 1.04 && minAngle(quad) >= 45;      // outline is a real four-cornered sheet
-  if (clean && !sides) return { quad, area: qa / n, reason: 'ok' };
-  // partly covered or partly outside: use what is visible
-  const why = sides ? 'edge' : 'covered';
-  if (clean) return { quad, area: qa / n, reason: 'partial', why };
-  const rect = minAreaRect(hl);
-  return { quad: orderCorners(rect), area: ha / n, reason: 'partial', why };
-}
-/* label the largest bright connected region of g > th (after closing small dark gaps such as text) */
-function region(g, w, h, th) {
-  const n = w * h;
-  let m = new Uint8Array(n); for (let i = 0; i < n; i++) m[i] = g[i] > th ? 1 : 0;
-  m = morph(morph(m, w, h, 1), w, h, 0);
-  const lab = new Int32Array(n), stack = new Int32Array(n);
-  let best = 0, bestLab = 0, cur = 0, touchBest = 0;
-  for (let i = 0; i < n; i++) {
-    if (!m[i] || lab[i]) continue;
-    cur++; let sp = 0, cnt = 0, touch = 0; stack[sp++] = i; lab[i] = cur;
-    while (sp) {
-      const p = stack[--sp], x = p % w, y = (p / w) | 0; cnt++;
-      if (x <= 1) touch |= 1; if (x >= w - 2) touch |= 2; if (y <= 1) touch |= 4; if (y >= h - 2) touch |= 8;
-      if (x > 0 && m[p - 1] && !lab[p - 1]) { lab[p - 1] = cur; stack[sp++] = p - 1; }
-      if (x < w - 1 && m[p + 1] && !lab[p + 1]) { lab[p + 1] = cur; stack[sp++] = p + 1; }
-      if (y > 0 && m[p - w] && !lab[p - w]) { lab[p - w] = cur; stack[sp++] = p - w; }
-      if (y < h - 1 && m[p + w] && !lab[p + w]) { lab[p + w] = cur; stack[sp++] = p + w; }
-    }
-    if (cnt > best) { best = cnt; bestLab = cur; touchBest = touch; }
-  }
-  return { lab, bestLab, best, touch: touchBest };
-}
-/* smallest rotated rectangle around a convex hull (one side always lies on a hull edge) */
-function minAreaRect(h) {
-  let bestA = Infinity, out = null;
-  for (let i = 0; i < h.length; i++) {
-    const p = h[i], q = h[(i + 1) % h.length], L = Math.hypot(q[0] - p[0], q[1] - p[1]);
-    if (L < 1e-6) continue;
-    const ux = (q[0] - p[0]) / L, uy = (q[1] - p[1]) / L;
-    let a0 = Infinity, a1 = -Infinity, b0 = Infinity, b1 = -Infinity;
-    for (const r of h) { const a = r[0] * ux + r[1] * uy, b = -r[0] * uy + r[1] * ux; a0 = Math.min(a0, a); a1 = Math.max(a1, a); b0 = Math.min(b0, b); b1 = Math.max(b1, b); }
-    const A = (a1 - a0) * (b1 - b0);
-    if (A < bestA) { bestA = A; out = [[a0, b0], [a1, b0], [a1, b1], [a0, b1]].map(([a, b]) => [a * ux - b * uy, a * uy + b * ux]); }
-  }
-  return out;
-}
-function morph(m, w, h, dilate) {
-  const o = new Uint8Array(m.length);
-  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
-    const i = y * w + x;
-    let v = m[i];
-    if (dilate) { if (!v) v = (x > 0 && m[i - 1]) || (x < w - 1 && m[i + 1]) || (y > 0 && m[i - w]) || (y < h - 1 && m[i + w]) ? 1 : 0; }
-    else if (v) v = (x > 0 && !m[i - 1]) || (x < w - 1 && !m[i + 1]) || (y > 0 && !m[i - w]) || (y < h - 1 && !m[i + w]) ? 0 : 1;
-    o[i] = v;
-  }
-  return o;
-}
+const { findPaper, toGray, polyArea } = PaperDetect;   // detect.js
 
 /* Sharpness: variance of the Laplacian on a full-resolution patch in the middle of the page. */
 function sharpness(cx, cy) {
@@ -391,7 +273,7 @@ function analyse(now) {
   if (acv.width !== AW || acv.height !== ah) { acv.width = AW; acv.height = ah; }
   actx.drawImage(video, F.fx, F.fy, F.fw, F.fh, 0, 0, AW, ah);
   const px = actx.getImageData(0, 0, AW, ah).data;
-  const r = findPaper(toGray(px, AW * ah), AW, ah, px);
+  const r = findPaper(toGray(px, AW * ah), AW, ah);
 
   if (!r.quad) {
     lostFrames++;
@@ -412,10 +294,10 @@ function analyse(now) {
 
   if (!armed) {
     // wait until a different page (or the same page moved a lot) is shown
-    const d = capturedQuad ? Math.max(...q.map((p, i) => Math.hypot(p[0] - capturedQuad[i][0], p[1] - capturedQuad[i][1]))) / AW : 1;
+    const same = capturedQuad && samePage(q, capturedQuad);
     // after a "what's visible" photo, a clean view of the whole page replaces it
-    if (d > 0.18) lastPartialId = null;   // a different page: keep the earlier photo
-    if (d > 0.18 || (lastPartialId && !partial)) { armed = true; capturedQuad = null; resetTrack(); }
+    if (!same) lastPartialId = null;      // a different page: keep the earlier photo
+    if (!same || (lastPartialId && !partial)) { armed = true; capturedQuad = null; resetTrack(); }
     else { drawOverlay(smooth, 'done'); setMeter(1); return setStatus('Saved ✓  Show the next page', 'ok'); }
   }
 
@@ -461,7 +343,13 @@ function drawOverlay(q, mode) {
 }
 
 /* ---------- capture ---------- */
-let lastPartialId = null;               // last photo that was only part of a page
+let lastPartialId = null;
+/* roughly the same sheet in the same place: centre moved little and size similar */
+function samePage(a, b) {
+  const c = q => [q.reduce((s, p) => s + p[0], 0) / 4, q.reduce((s, p) => s + p[1], 0) / 4];
+  const [ax, ay] = c(a), [bx, by] = c(b), r = polyArea(a) / (polyArea(b) || 1);
+  return Math.hypot(ax - bx, ay - by) / AW < 0.15 && r > 0.6 && r < 1.67;
+}               // last photo that was only part of a page
 async function capture(roughQuad, partial = false) {
   if (busy) return;
   busy = true;
@@ -475,11 +363,11 @@ async function capture(roughQuad, partial = false) {
     let quad = roughQuad;
     if (opt.flatten) {
       // re-detect the corners on a sharper, larger copy of the frame
-      const RW = 640, rh = Math.round(RW * vh / vw), rc = document.createElement('canvas');
+      const RW = 320, rh = Math.round(RW * vh / vw), rc = document.createElement('canvas');
       rc.width = RW; rc.height = rh;
       const rctx = rc.getContext('2d', { willReadFrequently: true }); rctx.drawImage(full, 0, 0, RW, rh);
       const px = rctx.getImageData(0, 0, RW, rh).data;
-      const r = findPaper(toGray(px, RW * rh), RW, rh, px);
+      const r = findPaper(toGray(px, RW * rh), RW, rh);
       // use the sharper outline only if it agrees with what the live view saw
       if (r.quad) {
         const q2 = r.quad.map(p => [p[0] * vw / RW, p[1] * vw / RW]);
@@ -693,5 +581,5 @@ addEventListener('touchstart', () => { try { audio ||= new (window.AudioContext 
 
 if ('serviceWorker' in navigator && location.protocol === 'https:') navigator.serviceWorker.register('sw.js').catch(() => {});
 // expose for testing
-window.__ps = { findPaper, toGray, homography, sharpness, minAreaRect };
+window.__ps = { findPaper, toGray, homography, sharpness };
 }

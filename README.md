@@ -7,3 +7,5 @@ Open the site in Safari, tap Share → Add to Home Screen, then open it from the
 Files: `index.html`, `style.css`, `app.js` (detection, sharpness check, capture, gallery), `sw.js` (offline cache), `manifest.webmanifest`.
 
 Zoom buttons (0.5 / 0.6 / 1× / 2) appear above the shutter. 0.5 and 0.6 use the ultra-wide camera when Safari lists it. When part of the page is covered or outside the picture, the outline turns orange and dashed, and after a slightly longer hold it saves what is visible. "Save to Photos" opens the share sheet, because iPhone web apps cannot write to Photos on their own.
+
+Page detection lives in `detect.js`: it tries several brightness cut-offs (so uneven light doesn't split the page), keeps the most sheet-like bright area, fits four straight sides, then snaps each side onto the strongest nearby page border. Corners hidden under objects are rebuilt where the sides meet. Pinch with two fingers to zoom; below 1× it switches to the ultra-wide camera when you let go.

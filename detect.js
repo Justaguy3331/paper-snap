@@ -1,0 +1,296 @@
+/* Paper Snap page detection.
+   Finds the sheet of paper as one large, bright, smooth area. Lighting can change slowly across the
+   page (lamp on one side, shadow on the other) without breaking it up, because neighbouring pixels
+   only need to be similar, not equally bright. The outline is then turned into four straight sides;
+   corners hidden under objects or outside the picture are rebuilt where those sides meet. */
+'use strict';
+var PaperDetect = (() => {
+
+function toGray(data, n) {
+  const g = new Uint8Array(n);
+  for (let i = 0, j = 0; i < n; i++, j += 4) g[i] = (data[j] * 77 + data[j + 1] * 150 + data[j + 2] * 29) >> 8;
+  return g;
+}
+
+/* 3x3 max (dilate) or min (erode) filter on a grey image, done as two 1-D passes */
+function rank3(g, w, h, max) {
+  const t = new Uint8Array(g.length), o = new Uint8Array(g.length);
+  for (let y = 0; y < h; y++) {
+    const r = y * w;
+    for (let x = 0; x < w; x++) {
+      let a = g[r + x]; const l = g[r + (x ? x - 1 : 0)], q = g[r + (x < w - 1 ? x + 1 : x)];
+      if (max) { if (l > a) a = l; if (q > a) a = q; } else { if (l < a) a = l; if (q < a) a = q; }
+      t[r + x] = a;
+    }
+  }
+  for (let y = 0; y < h; y++) {
+    const u = (y ? y - 1 : 0) * w, d = (y < h - 1 ? y + 1 : y) * w, r = y * w;
+    for (let x = 0; x < w; x++) {
+      let a = t[r + x]; const l = t[u + x], q = t[d + x];
+      if (max) { if (l > a) a = l; if (q > a) a = q; } else { if (l < a) a = l; if (q < a) a = q; }
+      o[r + x] = a;
+    }
+  }
+  return o;
+}
+function blur(g, w, h) {
+  const o = g.slice();
+  for (let y = 1; y < h - 1; y++) for (let x = 1; x < w - 1; x++) {
+    const i = y * w + x;
+    o[i] = (g[i - w - 1] + g[i - w] + g[i - w + 1] + g[i - 1] + g[i] + g[i + 1] + g[i + w - 1] + g[i + w] + g[i + w + 1]) / 9;
+  }
+  return o;
+}
+/* remove text, lines and other thin dark marks so the page becomes one smooth area */
+function clean(g, w, h) {
+  const k = Math.max(2, Math.round(w / 110));
+  let c = g;
+  for (let i = 0; i < k; i++) c = rank3(c, w, h, true);
+  for (let i = 0; i < k; i++) c = rank3(c, w, h, false);
+  return blur(c, w, h);
+}
+
+/* largest connected area of pixels brighter than t: its pixel count, which picture edges it touches, its outline */
+function largest(g, w, h, t, lab, stack) {
+  const n = w * h; lab.fill(0);
+  let cur = 0, best = 0, bestId = 0, bestTouch = 0;
+  for (let i = 0; i < n; i++) {
+    if (lab[i] || g[i] <= t) continue;
+    cur++; let sp = 0, cnt = 0, touch = 0; stack[sp++] = i; lab[i] = cur;
+    while (sp) {
+      const p = stack[--sp], x = p % w, y = (p / w) | 0; cnt++;
+      if (x <= 1) touch |= 1; if (x >= w - 2) touch |= 2; if (y <= 1) touch |= 4; if (y >= h - 2) touch |= 8;
+      if (x > 0 && !lab[p - 1] && g[p - 1] > t) { lab[p - 1] = cur; stack[sp++] = p - 1; }
+      if (x < w - 1 && !lab[p + 1] && g[p + 1] > t) { lab[p + 1] = cur; stack[sp++] = p + 1; }
+      if (y > 0 && !lab[p - w] && g[p - w] > t) { lab[p - w] = cur; stack[sp++] = p - w; }
+      if (y < h - 1 && !lab[p + w] && g[p + w] > t) { lab[p + w] = cur; stack[sp++] = p + w; }
+    }
+    if (cnt > best) { best = cnt; bestId = cur; bestTouch = touch; }
+  }
+  if (!bestId) return null;
+  const pts = [];
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+    const p = y * w + x; if (lab[p] !== bestId) continue;
+    if (x === 0 || y === 0 || x === w - 1 || y === h - 1 || lab[p - 1] !== bestId || lab[p + 1] !== bestId || lab[p - w] !== bestId || lab[p + w] !== bestId) pts.push([x + 0.5, y + 0.5]);
+  }
+  return { cnt: best, touch: bestTouch, pts };
+}
+
+/* ---- geometry ---- */
+const cross = (o, a, b) => (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0]);
+function hull(pts) {
+  pts.sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+  const lo = [], up = [];
+  for (const p of pts) { while (lo.length > 1 && cross(lo[lo.length - 2], lo[lo.length - 1], p) <= 0) lo.pop(); lo.push(p); }
+  for (let i = pts.length - 1; i >= 0; i--) { const p = pts[i]; while (up.length > 1 && cross(up[up.length - 2], up[up.length - 1], p) <= 0) up.pop(); up.push(p); }
+  up.pop(); lo.pop(); return lo.concat(up);
+}
+const polyArea = p => { let a = 0; for (let i = 0; i < p.length; i++) { const q = p[(i + 1) % p.length]; a += p[i][0] * q[1] - q[0] * p[i][1]; } return Math.abs(a) / 2; };
+function orderCorners(q) {
+  const cx = q.reduce((s, p) => s + p[0], 0) / 4, cy = q.reduce((s, p) => s + p[1], 0) / 4;
+  q = q.slice().sort((a, b) => Math.atan2(a[1] - cy, a[0] - cx) - Math.atan2(b[1] - cy, b[0] - cx));
+  let s = 0; for (let i = 1; i < 4; i++) if (q[i][0] + q[i][1] < q[s][0] + q[s][1]) s = i;
+  return [q[s], q[(s + 1) % 4], q[(s + 2) % 4], q[(s + 3) % 4]];
+}
+function minAngle(q) {
+  let m = 180;
+  for (let i = 0; i < 4; i++) {
+    const a = q[(i + 3) % 4], b = q[i], c = q[(i + 1) % 4];
+    const v1 = [a[0] - b[0], a[1] - b[1]], v2 = [c[0] - b[0], c[1] - b[1]];
+    const cos = (v1[0] * v2[0] + v1[1] * v2[1]) / (Math.hypot(...v1) * Math.hypot(...v2) || 1);
+    m = Math.min(m, Math.acos(Math.max(-1, Math.min(1, cos))) * 180 / Math.PI);
+  }
+  return m;
+}
+function isConvex(q) {
+  let sgn = 0;
+  for (let i = 0; i < 4; i++) {
+    const c = cross(q[i], q[(i + 1) % 4], q[(i + 2) % 4]);
+    if (Math.abs(c) < 1e-9) return false;
+    if (!sgn) sgn = Math.sign(c); else if (Math.sign(c) !== sgn) return false;
+  }
+  return true;
+}
+function minAreaRect(h) {
+  let bestA = Infinity, out = null;
+  for (let i = 0; i < h.length; i++) {
+    const p = h[i], q = h[(i + 1) % h.length], L = Math.hypot(q[0] - p[0], q[1] - p[1]);
+    if (L < 1e-6) continue;
+    const ux = (q[0] - p[0]) / L, uy = (q[1] - p[1]) / L;
+    let a0 = Infinity, a1 = -Infinity, b0 = Infinity, b1 = -Infinity;
+    for (const r of h) { const a = r[0] * ux + r[1] * uy, b = -r[0] * uy + r[1] * ux; a0 = Math.min(a0, a); a1 = Math.max(a1, a); b0 = Math.min(b0, b); b1 = Math.max(b1, b); }
+    const A = (a1 - a0) * (b1 - b0);
+    if (A < bestA) { bestA = A; out = [[a0, b0], [a1, b0], [a1, b1], [a0, b1]].map(([a, b]) => [a * ux - b * uy, a * uy + b * ux]); }
+  }
+  return out;
+}
+/* Douglas-Peucker on a closed polygon */
+function simplify(poly, eps) {
+  const n = poly.length; if (n <= 4) return poly.slice();
+  // start from the two points farthest apart
+  let a = 0, b = 0, best = -1;
+  for (let i = 0; i < n; i++) for (let j = i + 1; j < n; j++) { const d = (poly[i][0] - poly[j][0]) ** 2 + (poly[i][1] - poly[j][1]) ** 2; if (d > best) { best = d; a = i; b = j; } }
+  const keep = new Uint8Array(n); keep[a] = keep[b] = 1;
+  const rec = (i, j) => {                         // indices along the ring from i to j
+    const P = poly[i % n], Q = poly[j % n], L = Math.hypot(Q[0] - P[0], Q[1] - P[1]) || 1;
+    let far = -1, fd = 0;
+    for (let k = i + 1; k < j; k++) {
+      const R = poly[k % n], d = Math.abs((Q[0] - P[0]) * (P[1] - R[1]) - (P[0] - R[0]) * (Q[1] - P[1])) / L;
+      if (d > fd) { fd = d; far = k; }
+    }
+    if (fd > eps) { keep[far % n] = 1; rec(i, far); rec(far, j); }
+  };
+  rec(a, b); rec(b, a + n);
+  return poly.filter((_, i) => keep[i]);
+}
+function intersect(p1, p2, p3, p4) {
+  const d = (p1[0] - p2[0]) * (p3[1] - p4[1]) - (p1[1] - p2[1]) * (p3[0] - p4[0]);
+  if (Math.abs(d) < 1e-9) return null;
+  const a = p1[0] * p2[1] - p1[1] * p2[0], b = p3[0] * p4[1] - p3[1] * p4[0];
+  return [(a * (p3[0] - p4[0]) - (p1[0] - p2[0]) * b) / d, (a * (p3[1] - p4[1]) - (p1[1] - p2[1]) * b) / d];
+}
+/* four straight sides from a simplified outline: keep the 4 longest edges, meet them at the corners */
+function quadFromSides(poly) {
+  if (poly.length < 4) return null;
+  const edges = poly.map((p, i) => ({ i, p, q: poly[(i + 1) % poly.length], len: Math.hypot(poly[(i + 1) % poly.length][0] - p[0], poly[(i + 1) % poly.length][1] - p[1]) }));
+  const top = edges.slice().sort((a, b) => b.len - a.len).slice(0, 4).sort((a, b) => a.i - b.i);
+  const q = [];
+  for (let k = 0; k < 4; k++) {
+    const e1 = top[k], e2 = top[(k + 1) % 4], c = intersect(e1.p, e1.q, e2.p, e2.q);
+    if (!c) return null;
+    q.push(c);
+  }
+  return q;
+}
+
+/* ---- main ---- */
+/* outline → four sides. Returns {quad, rebuilt} */
+function fitQuad(hl, ha, w, h) {
+  let perim = 0; for (let i = 0; i < hl.length; i++) perim += Math.hypot(hl[(i + 1) % hl.length][0] - hl[i][0], hl[(i + 1) % hl.length][1] - hl[i][1]);
+  const poly = simplify(hl, Math.max(1.2, perim * 0.012));
+  let quad = quadFromSides(poly), rebuilt = poly.length > 4;
+  const inside = c => c[0] > -0.35 * w && c[0] < 1.35 * w && c[1] > -0.35 * h && c[1] < 1.35 * h;
+  const good = q => q && q.every(inside) && isConvex(q) && minAngle(q) >= 35 && polyArea(q) >= ha * 0.96 && polyArea(q) <= ha * 1.6;
+  if (!good(quad)) { quad = minAreaRect(hl); rebuilt = true; }
+  return { quad: orderCorners(quad), rebuilt };
+}
+
+/* How strongly the outline sits on a real border: along each side, the page just inside should be
+   clearly brighter than what is just outside. Sides on the picture's edge are skipped. Returns 0..1 */
+function edgeContrast(g, w, h, q) {
+  const cx = (q[0][0] + q[1][0] + q[2][0] + q[3][0]) / 4, cy = (q[0][1] + q[1][1] + q[2][1] + q[3][1]) / 4;
+  const d = Math.max(2, w / 70);
+  let sum = 0, cnt = 0, good = 0;
+  for (let i = 0; i < 4; i++) {
+    const a = q[i], b = q[(i + 1) % 4], L = Math.hypot(b[0] - a[0], b[1] - a[1]) || 1;
+    let nx = -(b[1] - a[1]) / L, ny = (b[0] - a[0]) / L;
+    const mx = (a[0] + b[0]) / 2, my = (a[1] + b[1]) / 2;
+    if ((cx - mx) * nx + (cy - my) * ny < 0) { nx = -nx; ny = -ny; }   // point inward
+    for (let k = 1; k < 20; k++) {
+      const f = k / 20, x = a[0] + (b[0] - a[0]) * f, y = a[1] + (b[1] - a[1]) * f;
+      const xi = Math.round(x + nx * d), yi = Math.round(y + ny * d), xo = Math.round(x - nx * d), yo = Math.round(y - ny * d);
+      if (xo < 0 || yo < 0 || xo >= w || yo >= h || xi < 0 || yi < 0 || xi >= w || yi >= h) continue;
+      const step = g[yi * w + xi] - g[yo * w + xo];
+      sum += Math.max(-40, Math.min(60, step)); cnt++;
+      if (step > 15) good++;
+    }
+  }
+  if (cnt < 12) return 0.5;                                       // almost all sides on the picture edge
+  return Math.max(0, Math.min(1, (good / cnt) * 0.7 + (sum / cnt / 40) * 0.3));
+}
+
+/* Move each side of a rough outline onto the strongest nearby border (bright inside, darker outside).
+   Each side is a line through two points; each point is slid along the side's normal and kept where
+   the border contrast is highest. Corners are where neighbouring sides meet. */
+function refineQuad(g, w, h, quad) {
+  const R = Math.round(w * 0.1), d = Math.max(2, Math.round(w / 80));
+  const lines = quad.map((p, i) => [p.slice(), quad[(i + 1) % 4].slice()]);
+  const cx = quad.reduce((s, p) => s + p[0], 0) / 4, cy = quad.reduce((s, p) => s + p[1], 0) / 4;
+  const corners = L => L.map((l, i) => intersect(L[(i + 3) % 4][0], L[(i + 3) % 4][1], l[0], l[1]));
+  function sideScore(L, i) {
+    const c = corners(L), a = c[i], b = c[(i + 1) % 4];
+    if (!a || !b) return -1e9;
+    const len = Math.hypot(b[0] - a[0], b[1] - a[1]) || 1;
+    let nx = -(b[1] - a[1]) / len, ny = (b[0] - a[0]) / len;
+    if ((cx - (a[0] + b[0]) / 2) * nx + (cy - (a[1] + b[1]) / 2) * ny < 0) { nx = -nx; ny = -ny; }
+    let sum = 0, cnt = 0;
+    const N = 24;
+    for (let k = 1; k < N; k++) {
+      const f = k / N, x = a[0] + (b[0] - a[0]) * f, y = a[1] + (b[1] - a[1]) * f;
+      const xi = Math.round(x + nx * d), yi = Math.round(y + ny * d), xo = Math.round(x - nx * d), yo = Math.round(y - ny * d);
+      if (xo < 0 || yo < 0 || xo >= w || yo >= h || xi < 0 || yi < 0 || xi >= w || yi >= h) continue;
+      const st = g[yi * w + xi] - g[yo * w + xo];
+      sum += st > 60 ? 60 : st < -30 ? -30 : st; cnt++;
+    }
+    return cnt < N * 0.3 ? null : sum / (N - 1);
+  }
+  for (let round = 0; round < 3; round++) {
+    for (let i = 0; i < 4; i++) {
+      const base = sideScore(lines, i);
+      if (base === null) continue;                              // side lies on the picture edge
+      for (let e = 0; e < 2; e++) {
+        const [p0, p1] = lines[i], len = Math.hypot(p1[0] - p0[0], p1[1] - p0[1]) || 1;
+        const nx = -(p1[1] - p0[1]) / len, ny = (p1[0] - p0[0]) / len, orig = lines[i][e].slice();
+        let bestO = 0, bestS = base;
+        for (let o = -R; o <= R; o++) {
+          if (!o) continue;
+          lines[i][e] = [orig[0] + nx * o, orig[1] + ny * o];
+          const sc = sideScore(lines, i);
+          if (sc !== null && sc > bestS + 0.01) { bestS = sc; bestO = o; }
+        }
+        lines[i][e] = [orig[0] + nx * bestO, orig[1] + ny * bestO];
+      }
+    }
+  }
+  const c = corners(lines);
+  return c.every(Boolean) ? orderCorners(c) : quad;
+}
+
+/* The page is the bright area that looks most like a sheet. Lighting changes how bright the page is,
+   so instead of one fixed brightness cut-off, several are tried and the one giving the biggest,
+   most four-sided shape wins. */
+function findPaper(gray, w, h) {
+  const n = w * h, g = clean(gray, w, h);
+  const hist = new Uint32Array(256); for (const v of g) hist[v]++;
+  const pct = f => { let a = 0; for (let v = 0; v < 256; v++) { a += hist[v]; if (a >= n * f) return v; } return 255; };
+  const lo = pct(0.08), hi = pct(0.97);
+  if (hi - lo < 30) return { reason: 'contrast' };
+  const lab = new Int32Array(n), stack = new Int32Array(n), STEPS = 10, cands = [];
+  for (let k = 1; k < STEPS; k++) {
+    const t = lo + (hi - lo) * k / STEPS;
+    const r = largest(g, w, h, t, lab, stack);
+    if (!r || r.cnt < n * 0.04) continue;
+    const hl = hull(r.pts); if (hl.length < 4) continue;
+    const ha = polyArea(hl); if (ha < n * 0.05) continue;
+    const fit = fitQuad(hl, ha, w, h), qa = polyArea(fit.quad);
+    const sides = [1, 2, 4, 8].filter(b => r.touch & b).length;
+    // a region spreading over most of the picture is the table or wall, not the page
+    const spread = sides >= 3 || qa > n * 0.85 ? 0.3 : 1;
+    cands.push({ t, fit, ha, cnt: r.cnt, sides, spread, pre: (qa / n) ** 0.6 * Math.min(1, r.cnt / qa) ** 2 * spread });
+  }
+  // snap the most promising outlines to the real borders, then keep the best:
+  // big, filled, four-sided and sitting on a real border
+  let best = null;
+  for (const c of cands.sort((a, b) => b.pre - a.pre).slice(0, 4)) {
+    let quad = refineQuad(g, w, h, c.fit.quad);
+    if (!isConvex(quad) || minAngle(quad) < 35) quad = c.fit.quad;
+    const qa = polyArea(quad), fill = Math.min(1, c.cnt / qa), ec = edgeContrast(g, w, h, quad);
+    const score = (qa / n) ** 0.6 * fill ** 2 * ec ** 2 * c.spread;
+    if (PaperDetect.debug) PaperDetect.debug.push({ t: Math.round(c.t), cnt: c.cnt, qa: Math.round(qa), fill: +fill.toFixed(2), ec: +ec.toFixed(2), sides: c.sides, score: +score.toFixed(4), q: quad.map(p => p.map(Math.round)) });
+    if (!best || score > best.score) best = { quad, rebuilt: c.fit.rebuilt, qa, ha: c.ha, cnt: c.cnt, fill, sides: c.sides, score };
+  }
+  if (!best) return { reason: 'none' };
+  if (best.sides >= 3 && best.cnt > n * 0.75) return { reason: 'close' };
+  if (best.fill < 0.6) return { reason: 'shape' };                  // not a sheet
+  if (best.qa < n * 0.06) return { reason: 'small' };
+  const covered = best.rebuilt && best.qa > best.ha * 1.04;
+  // cut off only if a corner of the page lies at or beyond the picture's edge (an object on the page
+  // that reaches the edge doesn't count)
+  const cut = best.quad.some(([x, y]) => x < 1.5 || y < 1.5 || x > w - 1.5 || y > h - 1.5);
+  best.sides = cut ? 1 : 0;
+  if (!cut && !covered) return { quad: best.quad, area: best.qa / n, reason: 'ok' };
+  return { quad: best.quad, area: best.qa / n, reason: 'partial', why: best.sides ? 'edge' : 'covered' };
+}
+
+return { findPaper, toGray, polyArea, clean, debug: null };
+})();
