@@ -6,8 +6,8 @@ const $ = id => document.getElementById(id);
 const video = $('video'), overlay = $('overlay'), octx = overlay.getContext('2d');
 
 /* ---------- settings ---------- */
-const APP_VERSION = 11;
-const DEF = { flatten: true, original: false, sound: true, sharp: 5, hold: 2, cool: 3, bw: false, auto: true, zoom: null, mode: 'page', v: APP_VERSION };
+const APP_VERSION = 12;
+const DEF = { flatten: true, original: false, sound: true, sharp: 5, hold: 2, cool: 3, bw: false, auto: true, locked: false, zoom: null, mode: 'page', v: APP_VERSION };
 let opt = { ...DEF };
 try { opt = { ...DEF, ...JSON.parse(localStorage.getItem('ps-opt') || '{}') }; } catch {}
 // version 5 made capture faster: shorten a hold time saved by an older version
@@ -63,6 +63,28 @@ function click() {
 }
 function flash() { const f = $('flash'); f.classList.add('on'); requestAnimationFrame(() => requestAnimationFrame(() => f.classList.remove('on'))); }
 
+/* ---------- lock: keeps the zoom and the mode as they are ---------- */
+let lockToastAt = 0;
+function lockedNote() {
+  if (!opt.locked) return false;
+  const now = Date.now();
+  if (now - lockToastAt > 1500) { lockToastAt = now; toast('Locked: tap the lock at the top right to change zoom or mode', 1800); }
+  const b = $('lockBtn'); b.classList.remove('nudge'); void b.offsetWidth; b.classList.add('nudge');
+  return true;
+}
+function paintLock() {
+  const b = $('lockBtn');
+  b.classList.toggle('on', opt.locked);
+  b.setAttribute('aria-pressed', opt.locked);
+  b.setAttribute('aria-label', opt.locked ? 'Unlock zoom and mode' : 'Lock zoom and mode');
+  $('lockShackle').setAttribute('d', opt.locked ? 'M8 11V7a4 4 0 0 1 8 0v4' : 'M8 11V7a4 4 0 0 1 7.75-1.4');
+  $('above').classList.toggle('locked', opt.locked);
+}
+$('lockBtn').onclick = () => {
+  opt.locked = !opt.locked; saveOpt(); paintLock();
+  toast(opt.locked ? 'Zoom and mode locked' : 'Zoom and mode unlocked', 1400);
+};
+
 /* ---------- camera and zoom ---------- */
 let stream = null, running = false, starting = false;
 let cams = null;                         // {uw, wide}: device ids of the ultra-wide (0.5×) and main (1×) cameras
@@ -98,7 +120,7 @@ function renderZoom() {
     b.textContent = p === active ? fmtZ(z) : (p < 1 ? '0.5' : p + '');
     b.className = p === active ? 'on' : '';
     b.setAttribute('aria-label', 'Zoom ' + p + 'x');
-    b.onclick = () => setZoom(p, true);
+    b.onclick = () => { if (!lockedNote()) setZoom(p, true); };
     box.append(b);
   }
 }
@@ -152,7 +174,7 @@ async function applyZoom(tr, z) {
   const dist = t => Math.hypot(t[0].clientX - t[1].clientX, t[0].clientY - t[1].clientY);
   const cam = $('cam');
   cam.addEventListener('touchstart', e => {
-    if (e.touches.length === 2) { pinch = { d0: dist(e.touches), z0: opt.zoom }; e.preventDefault(); }
+    if (e.touches.length === 2) { e.preventDefault(); if (!lockedNote()) pinch = { d0: dist(e.touches), z0: opt.zoom }; }
   }, { passive: false });
   cam.addEventListener('touchmove', e => {
     if (!pinch || e.touches.length < 2) return;
@@ -684,7 +706,7 @@ $('shutter').onclick = () => {
 };
 function paintModes() { document.querySelectorAll('#modes button').forEach(b => { const on = b.dataset.mode === opt.mode; b.classList.toggle('on', on); b.setAttribute('aria-selected', on); }); }
 document.querySelectorAll('#modes button').forEach(b => b.onclick = () => {
-  if (opt.mode === b.dataset.mode) return;
+  if (opt.mode === b.dataset.mode || lockedNote()) return;
   opt.mode = b.dataset.mode; saveOpt(); paintModes();
   armed = true; lastPartialId = null; capturedQuad = null; snapShot = null; resetTrack(); drawOverlay(null);
   toast(opt.mode === 'letters' ? 'Letters: takes the whole picture once the text is sharp' : 'Page: finds the sheet and straightens it', 2200);
@@ -724,7 +746,7 @@ function paintLabels() {
 }
 bind('optFlatten', 'flatten'); bind('optOriginal', 'original'); bind('optSound', 'sound'); bind('optBW', 'bw');
 bind('optSharp', 'sharp', true); bind('optHold', 'hold', true); bind('optCool', 'cool', true);
-paintLabels(); paintAuto(); paintModes(); refreshBar();
+paintLabels(); paintAuto(); paintModes(); paintLock(); refreshBar();
 // camera was allowed before: open it straight away instead of showing the start button
 if (opt.granted) { $('start').hidden = true; startCamera(); }
 addEventListener('touchstart', () => { try { audio ||= new (window.AudioContext || window.webkitAudioContext)(); audio.resume(); } catch {} }, { once: true, passive: true });

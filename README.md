@@ -13,3 +13,5 @@ Page detection lives in `detect.js`: it tries several brightness cut-offs (so un
 Two modes under the zoom buttons: **Page** finds the sheet, straightens and crops it. **Letters** looks for sharp text anywhere in the picture and then saves the whole picture, uncropped. Big letters (phone held close to the page) are judged by how readable they are, so close-ups are taken right away.
 
 After each photo the app waits a moment (3 s by default, Settings → Pause between photos) so it never takes a burst of pictures.
+
+The lock at the top right keeps the zoom and the mode (Page or Letters) as they are until you tap it again; it stays locked when you reopen the app.
