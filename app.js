@@ -6,7 +6,7 @@ const $ = id => document.getElementById(id);
 const video = $('video'), overlay = $('overlay'), octx = overlay.getContext('2d');
 
 /* ---------- settings ---------- */
-const APP_VERSION = 7;
+const APP_VERSION = 8;
 const DEF = { flatten: true, original: false, sound: true, sharp: 5, hold: 4, bw: false, auto: true, zoom: null, mode: 'page', v: APP_VERSION };
 let opt = { ...DEF };
 try { opt = { ...DEF, ...JSON.parse(localStorage.getItem('ps-opt') || '{}') }; } catch {}
@@ -333,7 +333,7 @@ function analyse(now) {
 /* ---------- Letters mode: wait for sharp letters anywhere, then take the whole picture ---------- */
 const TW = 320;                          // analysis width for letters (they need more detail than a page outline)
 const tcv = document.createElement('canvas'), tctx = tcv.getContext('2d', { willReadFrequently: true });
-let snapPrev = null, snapShot = null, noTextFrames = 0;
+let snapPrev = null, snapShot = null, noTextFrames = 0, textFrames = 0;
 /* a coarse copy of the picture, to tell whether the phone or the scene moved */
 function snap(g) { const o = new Uint8Array(Math.ceil(g.length / 7)); for (let i = 0, j = 0; i < g.length; i += 7, j++) o[j] = g[i]; return o; }
 function diff(a, b) { if (!a || !b || a.length !== b.length) return 255; let s = 0; for (let i = 0; i < a.length; i++) s += Math.abs(a[i] - b[i]); return s / a.length; }
@@ -346,6 +346,7 @@ function analyseLetters(now) {
   const r = PaperDetect.findText(gray, TW, th), sn = snap(gray), mv = diff(sn, snapPrev);
   snapPrev = sn;
   noTextFrames = r.found ? 0 : noTextFrames + 1;
+  textFrames = r.found ? textFrames + 1 : 0;
   if (!armed) {
     // after a photo, wait for something new: the picture changed a lot, or the letters went away
     if (diff(sn, snapShot) > 14 || noTextFrames > 6) { armed = true; snapShot = null; resetTrack(); }
@@ -367,7 +368,7 @@ function analyseLetters(now) {
   const lateOK = now - stableSince > 500 && sh >= need * 0.7;
   setMeter(Math.min(1, sh / need));
   drawCells(r);
-  if (!still) return setStatus('Letters found: hold still…');
+  if (!still || textFrames < 2) return setStatus('Letters found: hold still…');   // seen twice in a row, not by chance
   if (!(sharpOK || lateOK)) return setStatus('Focusing on the letters…', 'warn');
   if (opt.auto) { snapShot = sn; capture(null, false, true); }
   else setStatus('Ready: tap the button', 'ok');
@@ -380,8 +381,8 @@ function drawCells(r) {
   octx.clearRect(0, 0, W, H);
   if (!r || !r.found) return;
   const F = frameRect(), s = Math.min(W / F.vw, H / F.vh) * dz, ox = (W - F.vw * s) / 2, oy = (H - F.vh * s) / 2, k = F.fw / TW;
-  octx.fillStyle = '#ffd40055';
-  for (const [x, y] of r.cells) octx.fillRect(ox + (F.fx + x * k) * s, oy + (F.fy + y * k) * s, r.C * k * s - 1, r.C * k * s - 1);
+  octx.strokeStyle = '#ffd400'; octx.lineWidth = 1.5;
+  for (const [x, y, bw, bh] of r.boxes) octx.strokeRect(ox + (F.fx + x * k) * s, oy + (F.fy + y * k) * s, bw * k * s, bh * k * s);
 }
 
 /* map analysis coords → screen coords (video uses object-fit: cover, scaled by the digital zoom) */
@@ -409,13 +410,19 @@ function samePage(a, b) {
   const [ax, ay] = c(a), [bx, by] = c(b), r = polyArea(a) / (polyArea(b) || 1);
   return Math.hypot(ax - bx, ay - by) / AW < 0.15 && r > 0.6 && r < 1.67;
 }               // last photo that was only part of a page
-async function capture(roughQuad, partial = false, whole = false) {
+async function capture(roughQuad, partial = false, whole = false, manual = false) {
   if (busy) return;
   busy = true;
   const F = frameRect(), vw = Math.round(F.fw), vh = Math.round(F.fh);
   const full = document.createElement('canvas'); full.width = vw; full.height = vh;
   const fctx = full.getContext('2d', { willReadFrequently: true });
   fctx.drawImage(video, F.fx, F.fy, F.fw, F.fh, 0, 0, vw, vh);
+  if (whole && !manual) {
+    // Letters mode: check the frame actually taken still shows letters, else don't save it
+    const th = Math.round(TW * vh / vw), c2 = document.createElement('canvas'); c2.width = TW; c2.height = th;
+    const x2 = c2.getContext('2d', { willReadFrequently: true }); x2.drawImage(full, 0, 0, TW, th);
+    if (!PaperDetect.findText(toGray(x2.getImageData(0, 0, TW, th).data, TW * th), TW, th).found) { busy = false; textFrames = 0; return; }
+  }
   click(); flash();
   setStatus('Saving…', 'ok');
   try {
@@ -597,7 +604,7 @@ $('startBtn').onclick = () => { click(); startCamera(); };
 $('shutter').onclick = () => {
   if (!stream) return;
   const sc = frameRect().fw / AW;
-  if (opt.mode === 'letters') return capture(null, false, true);
+  if (opt.mode === 'letters') return capture(null, false, true, true);
   capture(smooth ? smooth.map(p => [p[0] * sc, p[1] * sc]) : null);
 };
 function paintModes() { document.querySelectorAll('#modes button').forEach(b => { const on = b.dataset.mode === opt.mode; b.classList.toggle('on', on); b.setAttribute('aria-selected', on); }); }

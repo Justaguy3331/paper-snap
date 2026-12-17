@@ -341,57 +341,89 @@ function findPaper(gray, w, h, rgba) {
 }
 
 /* ---- letters anywhere in the picture (Letters mode) ----
-   Letters are small marks that differ sharply from what's right around them: dark on light
-   (printed text) or light on dark (screens, signs). The picture is split into small cells; a cell
-   holds text when a fair share of it is such marks, and text cells come in groups (words, lines). */
+   A letter (or a short word) is a small mark that differs sharply from what's right around it:
+   dark on light (print) or light on dark (screens, signs). Marks alone are not enough, since a
+   desk, fabric or a keyboard edge has marks too. Writing is recognised by its order: marks of
+   similar height sitting side by side in a row, like letters on a line. */
 function findText(gray, w, h) {
-  const k = Math.max(1, Math.round(w / 160));
+  const k = Math.max(1, Math.round(w / 160)), n = w * h;
   let c = gray, o = gray;
   for (let i = 0; i < k; i++) c = rank3(c, w, h, true);
   for (let i = 0; i < k; i++) c = rank3(c, w, h, false);        // closing: dark marks filled in
   for (let i = 0; i < k; i++) o = rank3(o, w, h, false);
   for (let i = 0; i < k; i++) o = rank3(o, w, h, true);         // opening: light marks removed
-  const C = Math.max(8, Math.round(w / 26)), cw = Math.floor(w / C), ch = Math.floor(h / C);
-  const dens = new Float32Array(cw * ch);
-  for (let cy = 0; cy < ch; cy++) for (let cx = 0; cx < cw; cx++) {
-    let marks = 0, mn = 255, mx = 0;
-    for (let y = cy * C; y < cy * C + C; y++) for (let x = cx * C; x < cx * C + C; x++) {
-      const p = y * w + x, v = gray[p];
-      if (v < mn) mn = v; if (v > mx) mx = v;
-      if (c[p] - v > 22 || v - o[p] > 22) marks++;
+  const comps = [];
+  const lab = new Uint8Array(n), stack = new Int32Array(n);
+  for (const dark of [true, false]) {
+    const m = new Uint8Array(n);
+    for (let p = 0; p < n; p++) m[p] = dark ? (c[p] - gray[p] > 22 ? 1 : 0) : (gray[p] - o[p] > 22 ? 1 : 0);
+    lab.fill(0);
+    for (let i = 0; i < n; i++) {
+      if (!m[i] || lab[i]) continue;
+      let sp = 0, cnt = 0, x0 = w, x1 = 0, y0 = h, y1 = 0;
+      stack[sp++] = i; lab[i] = 1;
+      while (sp) {
+        const p = stack[--sp], x = p % w, y = (p / w) | 0; cnt++;
+        if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y;
+        for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) {
+          const X = x + dx, Y = y + dy, q = Y * w + X;
+          if (X >= 0 && Y >= 0 && X < w && Y < h && m[q] && !lab[q]) { lab[q] = 1; stack[sp++] = q; }
+        }
+      }
+      const bw = x1 - x0 + 1, bh = y1 - y0 + 1, fill = cnt / (bw * bh);
+      // letter- or word-sized, not a dot, not a long line, not a big blob
+      if (bh < 3 || bh > h * 0.1 || bw > w * 0.35 || cnt < 5) continue;
+      const ar = bw / bh;
+      if (ar < 0.12 || ar > 12 || fill < 0.12 || fill > 0.92) continue;
+      comps.push({ x: (x0 + x1) / 2, y: (y0 + y1) / 2, w: bw, h: bh, x0, y0, dark });
     }
-    const d = marks / (C * C);
-    dens[cy * cw + cx] = mx - mn > 50 && d >= 0.04 && d <= 0.5 ? d : 0;
   }
-  // keep cells that have a text neighbour, then find the biggest group
-  const keep = new Uint8Array(cw * ch);
-  for (let y = 0; y < ch; y++) for (let x = 0; x < cw; x++) {
-    if (!dens[y * cw + x]) continue;
-    let nb = 0;
-    for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) {
-      if (!dx && !dy) continue;
-      const X = x + dx, Y = y + dy;
-      if (X >= 0 && Y >= 0 && X < cw && Y < ch && dens[Y * cw + X]) nb++;
-    }
-    if (nb >= 1) keep[y * cw + x] = 1;
-  }
-  const lab = new Int32Array(cw * ch), cells = [];
-  let best = null, cur = 0;
-  for (let i = 0; i < cw * ch; i++) {
-    if (!keep[i]) continue;
-    cells.push([(i % cw) * C, ((i / cw) | 0) * C]);
-    if (lab[i]) continue;
-    cur++; const st = [i]; lab[i] = cur; let n = 0, sx = 0, sy = 0;
-    while (st.length) {
-      const p = st.pop(), x = p % cw, y = (p / cw) | 0; n++; sx += x; sy += y;
-      for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) {
-        const X = x + dx, Y = y + dy, q = Y * cw + X;
-        if (X >= 0 && Y >= 0 && X < cw && Y < ch && keep[q] && !lab[q]) { lab[q] = cur; st.push(q); }
+  // neighbours: similar height, same kind, close by along a roughly horizontal or vertical line
+  const G = 24, grid = new Map();
+  comps.forEach((cp, i) => { const key = ((cp.x / G) | 0) + ',' + ((cp.y / G) | 0); (grid.get(key) || grid.set(key, []).get(key)).push(i); });
+  const linked = new Uint8Array(comps.length), middle = [], mid = new Map();   // mid: i → {dir, nb: [j, k]}
+  comps.forEach((a, i) => {
+    const dirs = [];
+    const gx = (a.x / G) | 0, gy = (a.y / G) | 0, R = Math.ceil((a.w / 2 + a.h * 3) / G) + 1;
+    for (let yy = gy - R; yy <= gy + R; yy++) for (let xx = gx - R; xx <= gx + R; xx++) {
+      for (const j of grid.get(xx + ',' + yy) || []) {
+        if (j === i) continue;
+        const b = comps[j];
+        if (b.dark !== a.dark) continue;
+        const hr = Math.min(a.h, b.h) / Math.max(a.h, b.h);
+        if (hr < 0.55) continue;
+        const dx = b.x - a.x, dy = b.y - a.y, d = Math.hypot(dx, dy), hm = Math.max(a.h, b.h);
+        if (d > (a.w + b.w) / 2 + hm * 2.2 || d < 1) continue;
+        // along a line: mostly sideways (or mostly up/down if the text is turned)
+        const ang = Math.abs(Math.atan2(dy, dx) * 180 / Math.PI), off = Math.min(ang, 180 - ang);
+        if (off > 35 && Math.abs(90 - ang) > 35) continue;
+        dirs.push([dx / d, dy / d, j, d]);
       }
     }
-    if (!best || n > best.n) best = { n, at: [(sx / n + 0.5) * C, (sy / n + 0.5) * C] };
+    // a mark with neighbours on both sides is in the middle of a row of letters
+    for (let p = 0; p < dirs.length; p++) for (let q = p + 1; q < dirs.length; q++) {
+      // neighbours on opposite sides, nearly in a straight line, and at similar distances
+      const P = dirs[p], Q = dirs[q], gapRatio = Math.min(P[3], Q[3]) / Math.max(P[3], Q[3]);
+      if (P[0] * Q[0] + P[1] * Q[1] < -0.95 && gapRatio > 0.35) {
+        middle.push(i); linked[i] = 1; linked[P[2]] = 1; linked[Q[2]] = 1;
+        mid.set(i, { dir: [P[0], P[1]], nb: [P[2], Q[2]] });
+        p = dirs.length; break;
+      }
+    }
+  });
+  const boxes = comps.filter((_, i) => linked[i]).map(cp => [cp.x0, cp.y0, cp.w, cp.h]);
+  let sx = 0, sy = 0;
+  for (const i of middle) { sx += comps[i].x; sy += comps[i].y; }
+  // "a few letters": a little group of such rows-in-the-making close together. Random specks
+  // sometimes line up by chance, but rarely several times in the same spot
+  // a row of at least four: a middle mark whose neighbour is itself a middle mark of the same row
+  let rows = 0;
+  for (const [i, m] of mid) for (const j of m.nb) {
+    const o = mid.get(j);
+    if (o && Math.abs(o.dir[0] * m.dir[0] + o.dir[1] * m.dir[1]) > 0.94) { rows++; break; }
   }
-  return { found: !!best && best.n >= 2, cells, C, at: best ? best.at : null, count: cells.length };
+  const found = rows >= 6;                  // a word or two; chance line-ups in clutter stay below this
+  return { found, boxes, rows, at: middle.length ? [sx / middle.length, sy / middle.length] : null, count: middle.length };
 }
 
 return { findPaper, findText, toGray, polyArea, clean, debug: null };
